@@ -1689,3 +1689,366 @@ def test_pipeline_final_ast_matches_original(
     stages = planner.plan(sql)
 
     assert planner.parse(stages[-1].sql) == planner.parse(sql)
+
+
+# ── Execution equivalence ────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # SCAN
+        "SELECT * FROM flights",
+        # PROJECT
+        "SELECT origin, passengers FROM flights",
+        # FILTER
+        """
+        SELECT *
+        FROM flights
+        WHERE passengers > 150
+        """,
+        # INNER JOIN
+        """
+        SELECT *
+        FROM flights AS f
+        INNER JOIN airports AS a
+            ON f.origin = a.airport_code
+        """,
+        # LEFT JOIN
+        """
+        SELECT *
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        """,
+        # Grouped aggregation
+        """
+        SELECT origin, SUM(passengers) AS total
+        FROM flights
+        GROUP BY origin
+        """,
+        # Global aggregation
+        """
+        SELECT
+            COUNT(*) AS flights,
+            SUM(passengers) AS total
+        FROM flights
+        """,
+        # Complete projection pipeline
+        """
+        SELECT
+            f.origin,
+            a.region,
+            f.passengers * 2 AS adjusted
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        WHERE f.passengers > 150
+        """,
+        # Complete aggregation pipeline
+        """
+        SELECT
+            f.origin,
+            SUM(f.passengers) AS total,
+            COUNT(*) AS flights
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        WHERE f.passengers > 150
+        GROUP BY f.origin
+        """,
+        # NULL handling
+        """
+        SELECT
+            origin,
+            COALESCE(passengers, 0) AS passengers
+        FROM flights
+        """,
+        # Empty projection
+        """
+        SELECT origin
+        FROM flights
+        WHERE passengers > 1000
+        """,
+        # Empty grouped aggregation
+        """
+        SELECT origin, COUNT(*) AS flights
+        FROM flights
+        WHERE passengers > 1000
+        GROUP BY origin
+        """,
+        # Empty global aggregation
+        """
+        SELECT
+            COUNT(*) AS flights,
+            SUM(passengers) AS total
+        FROM flights
+        WHERE passengers > 1000
+        """,
+        # Duplicate rows
+        """
+        SELECT origin
+        FROM flights
+        """,
+    ],
+)
+def test_pipeline_execution_equivalence(
+    flight_engine: Engine,
+    sql: str,
+) -> None:
+    stages = _execute_plan(
+        flight_engine,
+        sql,
+    )
+
+    flight_engine.materialize(
+        "expected_result",
+        sql,
+    )
+
+    assert flight_engine.equivalent(
+        "expected_result",
+        stages[-1].output_table,
+    )
+
+
+def test_pipeline_detects_incorrect_result(
+    flight_engine: Engine,
+) -> None:
+    sql = """
+        SELECT origin, passengers
+        FROM flights
+        WHERE passengers > 150
+    """
+
+    stages = _execute_plan(
+        flight_engine,
+        sql,
+    )
+    flight_engine.materialize(
+        "expected_result",
+        sql,
+    )
+    final_table = stages[-1].output_table
+
+    assert flight_engine.equivalent(
+        "expected_result",
+        final_table,
+    )
+
+    flight_engine.execute(f"""
+        UPDATE "{final_table}"
+        SET passengers = passengers + 1
+    """)
+
+    assert not flight_engine.equivalent(
+        "expected_result",
+        final_table,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            "SELECT * FROM flights",
+            ("flights",),
+        ),
+        (
+            "SELECT * FROM FLIGHTS",
+            ("flights",),
+        ),
+        (
+            'SELECT * FROM "Flights"',
+            ("flights",),
+        ),
+        (
+            "SELECT * FROM flights AS f",
+            ("flights",),
+        ),
+        (
+            """
+           SELECT *
+           FROM flights AS f
+           INNER JOIN airports AS a
+               ON f.origin = a.airport_code
+           """,
+            ("flights", "airports"),
+        ),
+        (
+            """
+           SELECT *
+           FROM flights AS f
+           LEFT JOIN airports AS a
+               ON f.origin = a.airport_code
+           """,
+            ("flights", "airports"),
+        ),
+        (
+            """
+           SELECT *
+           FROM flights AS f
+           JOIN airports AS a
+               ON f.origin = a.airport_code
+           JOIN regions AS r
+               ON a.region = r.name
+           """,
+            ("flights", "airports", "regions"),
+        ),
+        (
+            """
+           SELECT *
+           FROM flights AS f1
+           JOIN flights AS f2
+               ON f1.origin = f2.origin
+           """,
+            ("flights",),
+        ),
+        (
+            """
+           SELECT *
+           FROM flights AS f
+           JOIN FLIGHTS AS f2
+               ON f.origin = f2.origin
+           """,
+            ("flights",),
+        ),
+        (
+            """
+           SELECT origin, COUNT(*)
+           FROM flights
+           WHERE passengers > 100
+           GROUP BY origin
+           """,
+            ("flights",),
+        ),
+        (
+            """
+           SELECT 'airports' AS label
+           FROM flights
+           """,
+            ("flights",),
+        ),
+        (
+            """
+           -- SELECT * FROM airports
+           SELECT * FROM flights
+           """,
+            ("flights",),
+        ),
+    ],
+)
+def test_planner_sources(
+    sql: str,
+    expected: tuple[str, ...],
+) -> None:
+    assert Planner().sources(sql) == expected
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1",
+        "SELECT * FROM catalog.database.flights",
+        "SELECT * FROM (SELECT * FROM read_csv('data.csv')) AS f",
+        "SELECT * FROM flights LIMIT 10",
+        "DELETE FROM flights",
+        "SELECT * FROM flights CROSS JOIN airports",
+    ],
+)
+def test_planner_sources_unsupported_sql(
+    sql: str,
+) -> None:
+    with pytest.raises(UnsupportedSQLError):
+        Planner().sources(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "",
+        "   ",
+        "SELECT * FROM (",
+    ],
+)
+def test_planner_sources_invalid_sql(
+    sql: str,
+) -> None:
+    with pytest.raises(InvalidSQLError):
+        Planner().sources(sql)
+
+
+def test_planner_sources_repeatable() -> None:
+    planner = Planner()
+    sql = """
+       SELECT *
+       FROM flights AS f
+       JOIN airports AS a
+           ON f.origin = a.airport_code
+   """
+    expected = ("flights", "airports")
+    for _ in range(5):
+        assert planner.sources(sql) == expected
+
+
+def test_planner_sources_independent_queries() -> None:
+    planner = Planner()
+    assert planner.sources("SELECT * FROM flights") == ("flights",)
+    assert planner.sources("SELECT * FROM airports") == ("airports",)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "x AS (SELECT * FROM x)",
+        "x AS (SELECT * FROM y), y AS (SELECT * FROM flights)",
+        "x AS (SELECT * FROM flights), X AS (SELECT * FROM flights)",
+        "x AS (SELECT * FROM flights LIMIT 2)",
+        "x AS (WITH y AS (SELECT * FROM flights LIMIT 1) SELECT * FROM y)",
+        "x AS (SELECT * FROM flights UNION SELECT * FROM read_csv('file.csv'))",
+    ],
+)
+def test_invalid_cte(body: str) -> None:
+    with pytest.raises(UnsupportedSQLError):
+        Planner().plan(f"WITH {body} SELECT * FROM x")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT DISTINCT * FROM flights",
+        "SELECT * FROM flights ORDER BY origin",
+        "SELECT DISTINCT origin FROM flights",
+        "SELECT COUNT(DISTINCT origin) FROM flights",
+        "SELECT SUM(passengers) OVER () FROM flights",
+        "SELECT * FROM flights WHERE passengers > (SELECT AVG(passengers) FROM flights)",
+        "SELECT * FROM flights WHERE origin IN (SELECT airport_code FROM airports)",
+        "SELECT * FROM flights WHERE EXISTS (SELECT 1 FROM airports)",
+        "SELECT origin, COUNT(*) FROM flights GROUP BY origin HAVING COUNT(*) > 1",
+        "SELECT (SELECT 1) FROM flights",
+        "SELECT ROW_NUMBER() OVER () FROM flights",
+        "SELECT RANK() OVER (ORDER BY passengers) FROM flights",
+        "WITH RECURSIVE source AS ( SELECT * FROM flights ) SELECT * FROM source",
+        "SELECT * FROM flights QUALIFY ROW_NUMBER() OVER () = 1",
+        "SELECT * FROM flights UNION ALL SELECT * FROM flights",
+    ],
+)
+def test_extended_select_plans(sql: str) -> None:
+    planner = Planner()
+    assert planner.parse(planner.plan(sql)[-1].sql) == planner.parse(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM flights; DELETE FROM flights",
+        "CREATE TABLE v AS SELECT * FROM flights; SELECT * FROM v",
+        "SELECT * FROM flights UNION ALL SELECT * FROM read_csv('other.csv')",
+        "SELECT * FROM flights WHERE EXISTS (SELECT random() FROM flights)",
+        "SELECT * FROM flights; COPY flights TO 'other.csv'",
+        "CREATE VOLATILE TABLE v AS (SELECT * FROM flights) WITH NO DATA ON COMMIT PRESERVE ROWS",
+    ],
+)
+def test_unsupported_scripts(sql: str) -> None:
+    with pytest.raises(UnsupportedSQLError):
+        Planner().plan(sql, dialect="teradata")
