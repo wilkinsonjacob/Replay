@@ -854,3 +854,298 @@ def test_plan_aggregate_empty_input() -> None:
         assert engine.preview("stage_03") == [
             (0, None),
         ]
+
+
+# ── PROJECT stages ───────────────────────────────────
+
+
+def test_plan_project() -> None:
+    stages = Planner().plan("SELECT origin FROM flights")
+
+    assert len(stages) == 2
+    assert stages[0].operation == Operation.SCAN
+
+    stage = stages[1]
+
+    assert stage.id == 2
+    assert stage.operation == Operation.PROJECT
+    assert stage.name == "Project columns"
+    assert stage.output_table == "stage_02"
+    assert stage.sql == "SELECT origin FROM flights"
+
+
+def test_plan_project_multiple_columns() -> None:
+    stages = Planner().plan("SELECT flight_id, origin, passengers FROM flights")
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.PROJECT
+    assert stages[1].sql == ("SELECT flight_id, origin, passengers FROM flights")
+
+
+def test_plan_project_column_alias() -> None:
+    stages = Planner().plan("SELECT origin AS airport FROM flights")
+
+    assert len(stages) == 2
+    assert stages[1].sql == ("SELECT origin AS airport FROM flights")
+
+
+def test_plan_project_qualified_column() -> None:
+    stages = Planner().plan("SELECT f.origin FROM flights AS f")
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.PROJECT
+    assert stages[1].sql == ("SELECT f.origin FROM flights AS f")
+
+
+def test_plan_project_qualified_wildcard() -> None:
+    stages = Planner().plan("SELECT f.* FROM flights AS f")
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.PROJECT
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "passengers * 2",
+        "passengers + 10",
+        "passengers - 10",
+        "passengers / 2",
+        "passengers * 2 AS adjusted",
+        "UPPER(origin)",
+        "LOWER(origin)",
+        "LENGTH(origin)",
+        "COALESCE(passengers, 0)",
+        "CAST(passengers AS VARCHAR)",
+        "42 AS constant",
+        "'ATL' AS airport",
+        "NULL AS missing",
+        "CASE WHEN passengers > 150 THEN 1 ELSE 0 END",
+    ],
+)
+def test_plan_project_expressions(expression: str) -> None:
+    planner = Planner()
+    sql = f"SELECT {expression} FROM flights"
+    stages = planner.plan(sql)
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.PROJECT
+    assert planner.parse(stages[1].sql) == planner.parse(sql)
+
+
+def test_plan_project_after_filter() -> None:
+    stages = Planner().plan("""
+        SELECT origin
+        FROM flights
+        WHERE passengers > 150
+    """)
+
+    assert len(stages) == 3
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.FILTER,
+        Operation.PROJECT,
+    ]
+    assert stages[2].sql == ("SELECT origin FROM flights WHERE passengers > 150")
+
+
+def test_plan_project_after_join() -> None:
+    stages = Planner().plan("""
+        SELECT f.origin, a.region
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+    """)
+
+    assert len(stages) == 3
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.JOIN,
+        Operation.PROJECT,
+    ]
+    assert "SELECT f.origin, a.region" in stages[2].sql
+    assert "LEFT JOIN airports AS a" in stages[2].sql
+
+
+def test_plan_project_after_join_and_filter() -> None:
+    stages = Planner().plan("""
+        SELECT f.origin, a.region
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        WHERE f.passengers > 150
+    """)
+
+    assert len(stages) == 4
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.JOIN,
+        Operation.FILTER,
+        Operation.PROJECT,
+    ]
+    assert [stage.id for stage in stages] == [1, 2, 3, 4]
+    assert stages[3].output_table == "stage_04"
+
+
+def test_plan_no_project_for_wildcard() -> None:
+    stages = Planner().plan("SELECT * FROM flights")
+
+    assert len(stages) == 1
+    assert stages[0].operation == Operation.SCAN
+
+
+def test_plan_no_project_after_aggregate() -> None:
+    stages = Planner().plan("""
+        SELECT origin, SUM(passengers) AS total
+        FROM flights
+        GROUP BY origin
+    """)
+
+    assert len(stages) == 2
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.AGGREGATE,
+    ]
+
+
+def test_plan_no_project_after_global_aggregate() -> None:
+    stages = Planner().plan("SELECT COUNT(*) FROM flights")
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.AGGREGATE
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        """
+        SELECT UNNEST([1, 2, 3])
+        FROM flights
+        """,
+        """
+        SELECT * EXCLUDE (passengers)
+        FROM flights
+        """,
+        """
+        SELECT * REPLACE (0 AS passengers)
+        FROM flights
+        """,
+    ],
+)
+def test_plan_unsupported_projection(sql: str) -> None:
+    with pytest.raises(UnsupportedSQLError):
+        Planner().plan(sql)
+
+
+def test_plan_project_execution() -> None:
+    stages = Planner().plan("""
+        SELECT
+            flight_id,
+            passengers * 2 AS adjusted
+        FROM flights
+    """)
+
+    with Engine() as engine:
+        engine.execute("""
+            CREATE TABLE flights AS
+            SELECT * FROM (
+                VALUES
+                    (1001, 'ATL', 180),
+                    (1002, 'ATL', 150),
+                    (1003, 'JFK', 200),
+                    (1004, 'LAX', 175)
+            ) AS t(flight_id, origin, passengers)
+        """)
+
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+
+        assert engine.count("stage_01") == 4
+        assert engine.count("stage_02") == 4
+        assert engine.columns("stage_01") == [
+            "flight_id",
+            "origin",
+            "passengers",
+        ]
+        assert engine.columns("stage_02") == [
+            "flight_id",
+            "adjusted",
+        ]
+        assert sorted(engine.preview("stage_02")) == [
+            (1001, 360),
+            (1002, 300),
+            (1003, 400),
+            (1004, 350),
+        ]
+
+
+def test_plan_project_after_filter_execution() -> None:
+    stages = Planner().plan("""
+        SELECT origin, passengers * 2 AS adjusted
+        FROM flights
+        WHERE passengers > 150
+    """)
+
+    with Engine() as engine:
+        engine.execute("""
+            CREATE TABLE flights AS
+            SELECT * FROM (
+                VALUES
+                    ('ATL', 180),
+                    ('ATL', 150),
+                    ('JFK', 200),
+                    ('LAX', 175)
+            ) AS t(origin, passengers)
+        """)
+
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+
+        assert engine.count("stage_01") == 4
+        assert engine.count("stage_02") == 3
+        assert engine.count("stage_03") == 3
+        assert engine.columns("stage_03") == [
+            "origin",
+            "adjusted",
+        ]
+        assert sorted(engine.preview("stage_03")) == [
+            ("ATL", 360),
+            ("JFK", 400),
+            ("LAX", 350),
+        ]
+
+
+def test_plan_project_empty_input() -> None:
+    stages = Planner().plan("""
+        SELECT passengers * 2 AS adjusted
+        FROM flights
+        WHERE passengers > 1000
+    """)
+
+    with Engine() as engine:
+        engine.execute("""
+            CREATE TABLE flights AS
+            SELECT * FROM (
+                VALUES (180), (150)
+            ) AS t(passengers)
+        """)
+
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+
+        assert engine.count("stage_01") == 2
+        assert engine.count("stage_02") == 0
+        assert engine.count("stage_03") == 0
+        assert engine.columns("stage_03") == [
+            "adjusted",
+        ]
+        assert engine.preview("stage_03") == []
