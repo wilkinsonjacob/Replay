@@ -398,3 +398,459 @@ def test_plan_join_execution() -> None:
             "airport_code",
             "region",
         ]
+
+
+# ── FILTER stages ────────────────────────────────────
+
+
+def test_plan_filter() -> None:
+    stages = Planner().plan("SELECT * FROM flights WHERE passengers > 150")
+    assert len(stages) == 2
+    assert stages[0].operation == Operation.SCAN
+    stage = stages[1]
+    assert stage.id == 2
+    assert stage.operation == Operation.FILTER
+    assert stage.name == "Filter rows"
+    assert stage.output_table == "stage_02"
+    assert stage.sql == ("SELECT * FROM flights WHERE passengers > 150")
+
+
+def test_plan_filter_with_alias() -> None:
+    stages = Planner().plan("""
+       SELECT *
+       FROM flights AS f
+       WHERE f.passengers > 150
+   """)
+    assert stages[0].sql == "SELECT * FROM flights AS f"
+    assert stages[1].sql == ("SELECT * FROM flights AS f WHERE f.passengers > 150")
+
+
+def test_plan_without_filter() -> None:
+    stages = Planner().plan("SELECT * FROM flights")
+    assert len(stages) == 1
+    assert stages[0].operation == Operation.SCAN
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "passengers > 150",
+        "passengers >= 150",
+        "passengers < 200",
+        "passengers <= 200",
+        "passengers = 180",
+        "passengers <> 180",
+        "passengers > 150 AND origin = 'ATL'",
+        "passengers > 150 OR origin = 'ATL'",
+        "NOT (passengers > 150)",
+        "passengers BETWEEN 150 AND 200",
+        "origin IN ('ATL', 'JFK')",
+        "origin NOT IN ('ATL', 'JFK')",
+        "origin LIKE 'A%'",
+        "origin IS NULL",
+        "origin IS NOT NULL",
+        "(passengers > 150 OR origin = 'ATL') AND passengers < 200",
+    ],
+)
+def test_plan_filter_predicates(condition: str) -> None:
+    planner = Planner()
+    sql = f"SELECT * FROM flights WHERE {condition}"
+    stages = planner.plan(sql)
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.FILTER
+    assert planner.parse(stages[1].sql) == planner.parse(sql)
+
+
+def test_plan_filter_after_join() -> None:
+    stages = Planner().plan("""
+       SELECT *
+       FROM flights AS f
+       LEFT JOIN airports AS a
+           ON f.origin = a.airport_code
+       WHERE f.passengers > 150
+   """)
+    assert len(stages) == 3
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.JOIN,
+        Operation.FILTER,
+    ]
+    assert stages[2].id == 3
+    assert stages[2].output_table == "stage_03"
+    assert "WHERE" not in stages[1].sql
+    assert "LEFT JOIN airports AS a" in stages[2].sql
+    assert "WHERE f.passengers > 150" in stages[2].sql
+
+
+def test_plan_filter_after_multiple_joins() -> None:
+    stages = Planner().plan("""
+       SELECT *
+       FROM flights AS f
+       JOIN airports AS a
+           ON f.origin = a.airport_code
+       JOIN regions AS r
+           ON a.region = r.name
+       WHERE f.passengers > 150
+   """)
+    assert len(stages) == 4
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.JOIN,
+        Operation.JOIN,
+        Operation.FILTER,
+    ]
+    assert stages[3].id == 4
+    assert stages[3].output_table == "stage_04"
+    assert "JOIN airports" in stages[3].sql
+    assert "JOIN regions" in stages[3].sql
+    assert "WHERE f.passengers > 150" in stages[3].sql
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "passengers > AVG(passengers)",
+        "ROW_NUMBER() OVER (ORDER BY passengers) = 1",
+    ],
+)
+def test_plan_unsupported_filter(condition: str) -> None:
+    with pytest.raises(UnsupportedSQLError):
+        Planner().plan(f"SELECT * FROM flights WHERE {condition}")
+
+
+def test_plan_filter_execution() -> None:
+    stages = Planner().plan("SELECT * FROM flights WHERE passengers > 150")
+    with Engine() as engine:
+        engine.execute("""
+           CREATE TABLE flights AS
+           SELECT * FROM (
+               VALUES
+                   (1001, 'ATL', 180),
+                   (1002, 'ATL', 150),
+                   (1003, 'JFK', 200),
+                   (1004, 'LAX', 175)
+           ) AS t(flight_id, origin, passengers)
+       """)
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+        assert engine.count("stage_01") == 4
+        assert engine.count("stage_02") == 3
+        assert sorted(engine.preview("stage_02")) == [
+            (1001, "ATL", 180),
+            (1003, "JFK", 200),
+            (1004, "LAX", 175),
+        ]
+
+
+def test_plan_filter_removes_all_rows() -> None:
+    stages = Planner().plan("SELECT * FROM flights WHERE passengers > 1000")
+    with Engine() as engine:
+        engine.execute("""
+           CREATE TABLE flights AS
+           SELECT * FROM (
+               VALUES
+                   (1001, 180),
+                   (1002, 150)
+           ) AS t(flight_id, passengers)
+       """)
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+        assert engine.count("stage_01") == 2
+        assert engine.count("stage_02") == 0
+        assert engine.preview("stage_02") == []
+        assert engine.columns("stage_02") == [
+            "flight_id",
+            "passengers",
+        ]
+
+
+# ── AGGREGATE stages ────────────────────────────────
+
+
+def test_plan_aggregate() -> None:
+    stages = Planner().plan("""
+        SELECT origin, SUM(passengers) AS total
+        FROM flights
+        GROUP BY origin
+    """)
+
+    assert len(stages) == 2
+    assert stages[0].operation == Operation.SCAN
+
+    stage = stages[1]
+
+    assert stage.id == 2
+    assert stage.operation == Operation.AGGREGATE
+    assert stage.name == "Aggregate rows"
+    assert stage.output_table == "stage_02"
+    assert stage.sql == (
+        "SELECT origin, SUM(passengers) AS total FROM flights GROUP BY origin"
+    )
+
+
+def test_plan_global_aggregate() -> None:
+    stages = Planner().plan("SELECT COUNT(*) FROM flights")
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.AGGREGATE
+    assert stages[1].sql == "SELECT COUNT(*) FROM flights"
+
+
+def test_plan_group_without_aggregate() -> None:
+    stages = Planner().plan("SELECT origin FROM flights GROUP BY origin")
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.AGGREGATE
+
+
+def test_plan_multiple_group_columns() -> None:
+    stages = Planner().plan("""
+        SELECT origin, destination, COUNT(*) AS flights
+        FROM flights
+        GROUP BY origin, destination
+    """)
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.AGGREGATE
+    assert "GROUP BY origin, destination" in stages[1].sql
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "COUNT(*)",
+        "COUNT(passengers)",
+        "SUM(passengers)",
+        "AVG(passengers)",
+        "MIN(passengers)",
+        "MAX(passengers)",
+        "SUM(passengers) AS total",
+        "AVG(passengers) AS average",
+        "SUM(passengers) + COUNT(*)",
+    ],
+)
+def test_plan_aggregate_functions(expression: str) -> None:
+    planner = Planner()
+    sql = f"SELECT {expression} FROM flights"
+    stages = planner.plan(sql)
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.AGGREGATE
+    assert planner.parse(stages[1].sql) == planner.parse(sql)
+
+
+def test_plan_multiple_aggregates() -> None:
+    stages = Planner().plan("""
+        SELECT
+            origin,
+            COUNT(*) AS flights,
+            SUM(passengers) AS total,
+            AVG(passengers) AS average,
+            MIN(passengers) AS minimum,
+            MAX(passengers) AS maximum
+        FROM flights
+        GROUP BY origin
+    """)
+
+    assert len(stages) == 2
+    assert stages[1].operation == Operation.AGGREGATE
+
+
+def test_plan_aggregate_after_filter() -> None:
+    stages = Planner().plan("""
+        SELECT origin, SUM(passengers) AS total
+        FROM flights
+        WHERE passengers > 150
+        GROUP BY origin
+    """)
+
+    assert len(stages) == 3
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.FILTER,
+        Operation.AGGREGATE,
+    ]
+
+    assert "GROUP BY" not in stages[1].sql
+    assert "WHERE passengers > 150" in stages[2].sql
+    assert "GROUP BY origin" in stages[2].sql
+
+
+def test_plan_aggregate_after_join() -> None:
+    stages = Planner().plan("""
+        SELECT f.origin, SUM(f.passengers) AS total
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        GROUP BY f.origin
+    """)
+
+    assert len(stages) == 3
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.JOIN,
+        Operation.AGGREGATE,
+    ]
+    assert "LEFT JOIN airports AS a" in stages[2].sql
+    assert "GROUP BY f.origin" in stages[2].sql
+
+
+def test_plan_aggregate_after_join_and_filter() -> None:
+    stages = Planner().plan("""
+        SELECT f.origin, SUM(f.passengers) AS total
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        WHERE f.passengers > 150
+        GROUP BY f.origin
+    """)
+
+    assert len(stages) == 4
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.JOIN,
+        Operation.FILTER,
+        Operation.AGGREGATE,
+    ]
+    assert [stage.id for stage in stages] == [1, 2, 3, 4]
+    assert stages[3].output_table == "stage_04"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT MEDIAN(passengers) FROM flights",
+        "SELECT STDDEV(passengers) FROM flights",
+        "SELECT ARRAY_AGG(origin) FROM flights",
+        """
+        SELECT origin, COUNT(*)
+        FROM flights
+        GROUP BY ROLLUP(origin)
+        """,
+        """
+        SELECT origin, COUNT(*)
+        FROM flights
+        GROUP BY CUBE(origin)
+        """,
+        """
+        SELECT origin, COUNT(*)
+        FROM flights
+        GROUP BY GROUPING SETS ((origin), ())
+        """,
+        """
+        SELECT COUNT(*) FILTER (WHERE passengers > 150)
+        FROM flights
+        """,
+    ],
+)
+def test_plan_unsupported_aggregation(sql: str) -> None:
+    with pytest.raises(UnsupportedSQLError):
+        Planner().plan(sql)
+
+
+def test_plan_aggregate_execution() -> None:
+    stages = Planner().plan("""
+        SELECT
+            origin,
+            SUM(passengers) AS total,
+            COUNT(*) AS flights
+        FROM flights
+        GROUP BY origin
+    """)
+
+    with Engine() as engine:
+        engine.execute("""
+            CREATE TABLE flights AS
+            SELECT * FROM (
+                VALUES
+                    (1001, 'ATL', 180),
+                    (1002, 'ATL', 150),
+                    (1003, 'JFK', 200),
+                    (1004, 'LAX', 175)
+            ) AS t(flight_id, origin, passengers)
+        """)
+
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+
+        assert engine.count("stage_01") == 4
+        assert engine.count("stage_02") == 3
+        assert engine.columns("stage_02") == [
+            "origin",
+            "total",
+            "flights",
+        ]
+        assert sorted(engine.preview("stage_02")) == [
+            ("ATL", 330, 2),
+            ("JFK", 200, 1),
+            ("LAX", 175, 1),
+        ]
+
+
+def test_plan_global_aggregate_execution() -> None:
+    stages = Planner().plan("""
+        SELECT
+            COUNT(*) AS flights,
+            SUM(passengers) AS total
+        FROM flights
+    """)
+
+    with Engine() as engine:
+        engine.execute("""
+            CREATE TABLE flights AS
+            SELECT * FROM (
+                VALUES (180), (150), (200), (175)
+            ) AS t(passengers)
+        """)
+
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+
+        assert engine.count("stage_01") == 4
+        assert engine.count("stage_02") == 1
+        assert engine.preview("stage_02") == [
+            (4, 705),
+        ]
+
+
+def test_plan_aggregate_empty_input() -> None:
+    stages = Planner().plan("""
+        SELECT
+            COUNT(*) AS flights,
+            SUM(passengers) AS total
+        FROM flights
+        WHERE passengers > 1000
+    """)
+
+    with Engine() as engine:
+        engine.execute("""
+            CREATE TABLE flights AS
+            SELECT * FROM (
+                VALUES (180), (150)
+            ) AS t(passengers)
+        """)
+
+        for stage in stages:
+            engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+
+        assert engine.count("stage_01") == 2
+        assert engine.count("stage_02") == 0
+        assert engine.count("stage_03") == 1
+        assert engine.preview("stage_03") == [
+            (0, None),
+        ]
