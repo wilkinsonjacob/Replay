@@ -1,0 +1,64 @@
+[project]
+name = "replay"
+version = "0.1.0"
+description = "Inspect SQL transformations stage by stage in DuckDB"
+readme = "README.md"
+authors = [{ name = "Jacob Wilkinson" }]
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=2.0.1",
+    "pyarrow>=26.0.1",
+    "rich>=15.0.0",
+    "sqlglot>=30.40.0",
+    "textual>=8.2.8",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+replay = "replay.cli:main"
+
+[project.optional-dependencies]
+teradata = ["teradatasql>=20.0.0.19", "keyring>=24", "boto3>=1.34"]
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ty.rules]
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+possibly-unresolved-reference = "warn"
+unsound-return = "error"
+
+[tool.ruff]
+extend-exclude = ["vendor"]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "SIM", "RET", "UP", "PIE", "RUF100", "ANN", "PYI", "PLW"]
+preview = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.7",
+    "textual-dev>=1.8.0",
+    "ty>=1.4.0",
+]
+
+[tool.ty.environment]
+python = ".venv"
+
+[tool.ty.src]
+exclude = ["vendor"]
+
+[tool.commitizen]
+name = "cz_conventional_commits"
