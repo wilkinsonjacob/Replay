@@ -871,3 +871,378 @@ def test_driver_import_failure(
         pytest.raises(ConnectorDependencyError),
     ):
         connector.connect()
+
+
+# Extraction interface tests
+
+
+def test_extract_without_connection(
+    connector: TeradataConnector,
+    extraction_request: ExtractionRequest,
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ConnectorClosedError):
+        connector.extract(
+            extraction_request,
+            tmp_path / "flights.parquet",
+        )
+
+
+def test_extract_driver_failure_closes_cursor(
+    connector: TeradataConnector,
+    extraction_request: ExtractionRequest,
+    driver: Mock,
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "flights.parquet"
+    cursor = driver.connect.return_value.cursor.return_value
+    cursor.execute.side_effect = RuntimeError("driver failed")
+    with (
+        patch.object(
+            connector,
+            "_load_driver",
+            return_value=driver,
+        ),
+        connector,
+        pytest.raises(ExtractionError, match="Teradata extraction failed"),
+    ):
+        connector.extract(
+            extraction_request,
+            destination,
+        )
+    cursor.close.assert_called_once_with()
+    assert not destination.exists()
+
+
+def test_extract_cancelled(
+    connector: TeradataConnector,
+    extraction_request: ExtractionRequest,
+    driver: Mock,
+    tmp_path: Path,
+) -> None:
+    event = Event()
+    event.set()
+    with (
+        patch.object(
+            connector,
+            "_load_driver",
+            return_value=driver,
+        ),
+        connector,
+        pytest.raises(ExtractionCancelledError),
+    ):
+        connector.extract(
+            extraction_request,
+            tmp_path / "flights.parquet",
+            cancel_event=event,
+        )
+
+
+# Exception hierarchy tests
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        ConnectorDependencyError,
+        ConnectorConfigurationError,
+        CredentialError,
+    ],
+)
+def test_exception_hierarchy(
+    error_type: type[Exception],
+) -> None:
+    assert issubclass(error_type, ReplayError)
+
+
+DESCRIPTION = [
+    ("id", None, None, None, None, None, True),
+    ("amount", None, None, None, 10, 2, True),
+    ("created", None, None, None, None, None, True),
+]
+TYPES = ["INTEGER", "DECIMAL", "TIMESTAMP(6)"]
+
+
+class Cursor:
+    description = DESCRIPTION
+    columntypename = TYPES
+
+    def __init__(self, batches: list[list[tuple[object, ...]]]) -> None:
+        self.batches = iter(batches)
+        self.closed = False
+
+    def execute(self, sql: str, params: tuple[object, ...]) -> None:
+        self.executed = (sql, params)
+
+    def fetchmany(self, size: int) -> list[tuple[object, ...]]:
+        return next(self.batches, [])
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class Connection:
+    def __init__(self, cursor: Cursor) -> None:
+        self.result = cursor
+
+    def cursor(self) -> Cursor:
+        return self.result
+
+    def close(self) -> None:
+        pass
+
+
+def batch_connector(cursor: Cursor) -> TeradataConnector:
+    instance = TeradataConnector(TeradataConfig("host", "user", "password"))
+    instance._connection = Connection(cursor)
+    return instance
+
+
+def test_batches_preserve_metadata_with_null_first_batch(tmp_path: Path) -> None:
+    cursor = Cursor(
+        [[(None, None, None)], [(7, Decimal("12.34"), datetime(2026, 1, 1))]]
+    )
+    events = []
+    result = batch_connector(cursor).extract(
+        ExtractionRequest(
+            TableReference("t", "ops"),
+            full_table=True,
+            limits=ExtractionLimits(batch_size=1),
+        ),
+        tmp_path / "out.parquet",
+        on_progress=events.append,
+    )
+    table = pq.read_table(result.path)
+    assert result.row_count == 2 and cursor.closed
+    assert table.schema.field("id").type == pa.int32()
+    assert table.schema.field("amount").type == pa.decimal128(10, 2)
+    assert table.column("amount").to_pylist() == [None, Decimal("12.34")]
+    assert events[-1].status == "complete" and events[-1].batches_fetched == 2
+
+
+def test_empty_and_unsupported_types(tmp_path: Path) -> None:
+    result = batch_connector(Cursor([])).extract(
+        ExtractionRequest(TableReference("t"), full_table=True),
+        tmp_path / "empty.parquet",
+    )
+    assert pq.read_table(result.path).schema == arrow_schema(DESCRIPTION, TYPES)
+    with pytest.raises(ExtractionError, match="Unsupported Teradata type"):
+        arrow_schema([DESCRIPTION[0]], ["TIMESTAMP WITH TIME ZONE"])
+
+
+def test_limit_and_cancellation_leave_no_output(tmp_path: Path) -> None:
+    cursor = Cursor([[(1, None, None), (2, None, None)]])
+    request = ExtractionRequest(
+        TableReference("t"),
+        full_table=True,
+        limits=ExtractionLimits(max_rows_per_table=1),
+    )
+    with pytest.raises(ExtractionLimitError):
+        batch_connector(cursor).extract(request, tmp_path / "out.parquet")
+    assert cursor.closed and not list(tmp_path.iterdir())
+    cancel = Event()
+    cancel.set()
+    with pytest.raises(ExtractionCancelledError):
+        batch_connector(Cursor([])).extract(
+            request, tmp_path / "out.parquet", cancel_event=cancel
+        )
+
+
+def test_cancel_between_batches_cleans_up(tmp_path: Path) -> None:
+    cancel = Event()
+    cursor = Cursor([[(1, None, None)], [(2, None, None)]])
+    events = []
+
+    def on_progress(event: ExtractionProgress) -> None:
+        events.append(event)
+        if event.batches_fetched == 1:
+            cancel.set()
+
+    with pytest.raises(ExtractionCancelledError):
+        batch_connector(cursor).extract(
+            ExtractionRequest(TableReference("t"), full_table=True),
+            tmp_path / "out.parquet",
+            on_progress=on_progress,
+            cancel_event=cancel,
+        )
+    assert cursor.closed and not list(tmp_path.iterdir())
+    assert events[-1].status == "cancelled"
+
+
+def test_byte_limit_and_existing_destination(tmp_path: Path) -> None:
+    destination = tmp_path / "out.parquet"
+    request = ExtractionRequest(
+        TableReference("t"), full_table=True, limits=ExtractionLimits(max_total_bytes=1)
+    )
+    with pytest.raises(ExtractionLimitError):
+        batch_connector(Cursor([])).extract(request, destination)
+    assert not destination.exists()
+    destination.write_bytes(b"existing")
+    with pytest.raises(ExtractionError, match="already exists"):
+        batch_connector(Cursor([])).extract(request, destination)
+    assert destination.read_bytes() == b"existing"
+
+
+class FakeCursor:
+    description = [("id", None, None, None, None, None, True)]
+    columntypename = ["INTEGER"]
+
+    def __init__(self, batches: list[list[tuple[int]]]) -> None:
+        self.batches = iter(batches)
+        self.closed = False
+        self.fetch_sizes: list[int] = []
+        self.on_fetch: Callable[[], None] = lambda: None
+        self.on_close: Callable[[], None] = lambda: None
+
+    def execute(self, sql: str, params: tuple[object, ...]) -> None:
+        pass
+
+    def fetchmany(self, size: int) -> list[tuple[int]]:
+        self.fetch_sizes.append(size)
+        self.on_fetch()
+        return next(self.batches, [])
+
+    def close(self) -> None:
+        self.closed = True
+        self.on_close()
+
+
+class FakeConnection:
+    def __init__(self, cursor: FakeCursor) -> None:
+        self.cursor_value = cursor
+
+    def cursor(self) -> FakeCursor:
+        return self.cursor_value
+
+    def close(self) -> None:
+        pass
+
+
+def safety_connector(cursor: FakeCursor) -> TeradataConnector:
+    result = TeradataConnector(TeradataConfig("host", "user", "password"))
+    result._connection = FakeConnection(cursor)
+    return result
+
+
+def request(**limits: int) -> ExtractionRequest:
+    return ExtractionRequest(
+        TableReference("flights", "ops"),
+        full_table=True,
+        limits=ExtractionLimits(**limits),
+    )
+
+
+def test_exact_row_limit_is_not_truncated(tmp_path: Path) -> None:
+    cursor = FakeCursor([[(1,), (2,)], []])
+    result = safety_connector(cursor).extract(
+        request(max_rows_per_table=2, batch_size=2), tmp_path / "flights.parquet"
+    )
+    assert result.row_count == 2
+    assert pq.read_table(result.path).column("id").to_pylist() == [1, 2]
+    assert cursor.closed
+
+
+def test_fetch_is_bounded_by_remaining_rows_plus_one(tmp_path: Path) -> None:
+    cursor = FakeCursor([[(1,)], [(2,)], []])
+    safety_connector(cursor).extract(
+        request(max_rows_per_table=2, batch_size=100), tmp_path / "flights.parquet"
+    )
+    assert cursor.fetch_sizes == [3, 2, 1]
+
+
+def test_total_row_limit_fails_without_publishing(tmp_path: Path) -> None:
+    cursor = FakeCursor([[(1,)], [(2,)]])
+    events: list[ExtractionProgress] = []
+    with pytest.raises(ExtractionLimitError) as error:
+        safety_connector(cursor).extract(
+            request(max_total_rows=1),
+            tmp_path / "flights.parquet",
+            on_progress=events.append,
+        )
+    assert (error.value.limit, error.value.maximum, error.value.actual) == (
+        "max_total_rows",
+        1,
+        2,
+    )
+    assert cursor.closed and not list(tmp_path.iterdir())
+    assert events[-1].status == ExtractionStatus.FAILED
+
+
+def test_timeout_after_fetch_discards_partial_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr("replay.connectors.teradata.perf_counter", lambda: clock[0])
+    cursor = FakeCursor([[(1,)], [(2,)]])
+    count = [0]
+
+    def advance_clock() -> None:
+        count[0] += 1
+        if count[0] == 2:
+            clock[0] = 2.0
+
+    cursor.on_fetch = advance_clock
+    events: list[ExtractionProgress] = []
+    with pytest.raises(ExtractionTimeoutError):
+        safety_connector(cursor).extract(
+            request(timeout_seconds=1),
+            tmp_path / "flights.parquet",
+            on_progress=events.append,
+        )
+    assert cursor.closed and not list(tmp_path.iterdir())
+    assert events[-1].status == ExtractionStatus.FAILED
+
+
+def test_driver_fetch_failure_after_batch_discards_partial_output(
+    tmp_path: Path,
+) -> None:
+    cursor = FakeCursor([[(1,)]])
+    count = [0]
+
+    def fail_second_fetch() -> None:
+        count[0] += 1
+        if count[0] == 2:
+            raise RuntimeError("fetch failed")
+
+    cursor.on_fetch = fail_second_fetch
+    with pytest.raises(ExtractionError):
+        safety_connector(cursor).extract(request(), tmp_path / "flights.parquet")
+    assert cursor.closed and not list(tmp_path.iterdir())
+
+
+def test_destination_created_during_extraction_is_preserved(tmp_path: Path) -> None:
+    destination = tmp_path / "flights.parquet"
+    cursor = FakeCursor([[(1,)]])
+
+    def concurrent_write() -> None:
+        destination.write_bytes(b"concurrent writer")
+
+    cursor.on_close = concurrent_write
+    with pytest.raises(ExtractionError):
+        safety_connector(cursor).extract(request(), destination)
+    assert destination.read_bytes() == b"concurrent writer"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_cleanup_error_does_not_replace_limit_failure(tmp_path: Path) -> None:
+    cursor = FakeCursor([[(1,), (2,)]])
+
+    def fail_close() -> None:
+        raise RuntimeError("close failed")
+
+    cursor.on_close = fail_close
+    with pytest.raises(ExtractionLimitError):
+        safety_connector(cursor).extract(
+            request(max_rows_per_table=1), tmp_path / "flights.parquet"
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_missing_keyring_credentials() -> None:
+    module = Mock()
+    module.get_password.return_value = None
+    with (
+        patch("replay.connectors.teradata.import_module", return_value=module),
+        pytest.raises(CredentialError),
+    ):
+        TeradataConfig(host="example").connection_parameters()
