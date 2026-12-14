@@ -498,3 +498,376 @@ def test_direct_config_does_not_load_credential_dependencies() -> None:
             password="secret",
         )
     importer.assert_not_called()
+
+
+# Connector lifecycle tests
+
+
+def test_connector_name(
+    connector: TeradataConnector,
+) -> None:
+    assert connector.name == "teradata"
+
+
+def test_initial_state(
+    connector: TeradataConnector,
+) -> None:
+    assert not connector.connected
+
+
+def test_connector_config(
+    connector: TeradataConnector,
+    config: TeradataConfig,
+) -> None:
+    assert connector.config is config
+
+
+def test_connect(
+    connector: TeradataConnector,
+    config: TeradataConfig,
+    driver: Mock,
+) -> None:
+    with patch.object(
+        connector,
+        "_load_driver",
+        return_value=driver,
+    ):
+        connector.connect()
+    try:
+        assert connector.connected
+        driver.connect.assert_called_once_with(**config.connection_parameters())
+    finally:
+        connector.close()
+
+
+def test_connect_idempotent(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    with patch.object(
+        connector,
+        "_load_driver",
+        return_value=driver,
+    ):
+        try:
+            connector.connect()
+            connector.connect()
+            driver.connect.assert_called_once()
+        finally:
+            connector.close()
+
+
+def test_close(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    with patch.object(
+        connector,
+        "_load_driver",
+        return_value=driver,
+    ):
+        connector.connect()
+    connector.close()
+    assert not connector.connected
+    driver.connect.return_value.close.assert_called_once()
+
+
+def test_close_idempotent(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    with patch.object(
+        connector,
+        "_load_driver",
+        return_value=driver,
+    ):
+        connector.connect()
+    connector.close()
+    connector.close()
+    driver.connect.return_value.close.assert_called_once()
+
+
+def test_close_without_connection(
+    connector: TeradataConnector,
+) -> None:
+    connector.close()
+    assert not connector.connected
+
+
+def test_context_manager(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    with (
+        patch.object(
+            connector,
+            "_load_driver",
+            return_value=driver,
+        ),
+        connector as active,
+    ):
+        assert active is connector
+        assert active.connected
+    assert not connector.connected
+    driver.connect.return_value.close.assert_called_once()
+
+
+def test_context_manager_exception(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    with (
+        patch.object(
+            connector,
+            "_load_driver",
+            return_value=driver,
+        ),
+        pytest.raises(RuntimeError),
+        connector,
+    ):
+        raise RuntimeError("Failure")
+    assert not connector.connected
+    driver.connect.return_value.close.assert_called_once()
+
+
+def test_reconnect(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    with patch.object(
+        connector,
+        "_load_driver",
+        return_value=driver,
+    ):
+        with connector:
+            assert connector.connected
+        with connector:
+            assert connector.connected
+    assert driver.connect.call_count == 2
+    assert not connector.connected
+
+
+def test_independent_connections(
+    config: TeradataConfig,
+    driver: Mock,
+) -> None:
+    first = TeradataConnector(config)
+    second = TeradataConnector(config)
+    first_connection = Mock()
+    second_connection = Mock()
+    driver.connect.side_effect = [
+        first_connection,
+        second_connection,
+    ]
+    with (
+        patch.object(
+            TeradataConnector,
+            "_load_driver",
+            return_value=driver,
+        ),
+        first,
+        second,
+    ):
+        assert first.connected
+        assert second.connected
+        assert first._get_connection() is first_connection
+        assert second._get_connection() is second_connection
+    first_connection.close.assert_called_once()
+    second_connection.close.assert_called_once()
+
+
+def test_shared_credentials_retrieved_once(
+    credential_loader: Mock,
+    driver: Mock,
+) -> None:
+    with patch(
+        "replay.connectors.teradata._load_credentials",
+        new=credential_loader,
+    ):
+        config = TeradataConfig.from_secret(
+            host="teradata.example.com",
+            secret_name="my_secret",
+        )
+        driver.connect.side_effect = [Mock(), Mock()]
+        with (
+            patch.object(
+                TeradataConnector,
+                "_load_driver",
+                return_value=driver,
+            ),
+            TeradataConnector(config),
+            TeradataConnector(config),
+        ):
+            pass
+    credential_loader.assert_called_once()
+    assert driver.connect.call_count == 2
+
+
+# Connection error tests
+
+
+def test_connection_failure(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    driver.connect.side_effect = RuntimeError("Connection failed")
+    with (
+        patch.object(
+            connector,
+            "_load_driver",
+            return_value=driver,
+        ),
+        pytest.raises(ConnectionError),
+    ):
+        connector.connect()
+    assert not connector.connected
+
+
+def test_connection_error_hides_credentials(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    driver.connect.side_effect = RuntimeError(
+        "Authentication failed: password=test_password"
+    )
+    with (
+        patch.object(
+            connector,
+            "_load_driver",
+            return_value=driver,
+        ),
+        pytest.raises(ConnectionError) as exc,
+    ):
+        connector.connect()
+    assert "test_password" not in str(exc.value)
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__
+
+
+def test_close_failure(
+    connector: TeradataConnector,
+    driver: Mock,
+) -> None:
+    driver.connect.return_value.close.side_effect = RuntimeError("Cleanup failed")
+    with patch.object(
+        connector,
+        "_load_driver",
+        return_value=driver,
+    ):
+        connector.connect()
+    with pytest.raises(ConnectionError):
+        connector.close()
+    assert not connector.connected
+
+
+def test_get_connection_without_connecting(
+    connector: TeradataConnector,
+) -> None:
+    with pytest.raises(ConnectorClosedError):
+        connector._get_connection()
+
+
+def test_connection_uses_keyring_and_native_driver() -> None:
+    keyring, driver = Mock(), Mock()
+    keyring.get_password.side_effect = ["demo", "test-password"]
+    with (
+        patch(
+            "replay.connectors.teradata.import_module", side_effect=[keyring, driver]
+        ),
+        TeradataConnector(
+            TeradataConfig(host="example", database="ops", service="test-service")
+        ),
+    ):
+        pass
+    assert [call.args for call in keyring.get_password.call_args_list] == [
+        ("test-service", "username"),
+        ("test-service", "password"),
+    ]
+    driver.connect.assert_called_once_with(
+        host="example",
+        user="demo",
+        password="test-password",
+        logmech="LDAP",
+        encryptdata="true",
+        database="ops",
+    )
+
+
+def test_default_config_never_sends_partial_credentials() -> None:
+    with pytest.raises(ConnectorConfigurationError):
+        TeradataConfig(user="demo")
+    with pytest.raises(ConnectorConfigurationError):
+        TeradataConfig(password="demo")
+
+
+# Optional driver tests
+
+
+def test_lazy_driver_loading(
+    config: TeradataConfig,
+) -> None:
+    with patch("replay.connectors.teradata.import_module") as importer:
+        connector = TeradataConnector(config)
+        assert not connector.connected
+    importer.assert_not_called()
+
+
+def test_load_driver(driver: Mock) -> None:
+    with patch(
+        "replay.connectors.teradata.import_module",
+        return_value=driver,
+    ) as importer:
+        result = TeradataConnector._load_driver()
+    assert result is driver
+    importer.assert_called_once_with("teradatasql")
+
+
+def test_missing_driver(
+    connector: TeradataConnector,
+) -> None:
+    with (
+        patch(
+            "replay.connectors.teradata.import_module",
+            side_effect=ModuleNotFoundError(name="teradatasql"),
+        ),
+        pytest.raises(
+            ConnectorDependencyError,
+            match="teradata extra",
+        ),
+    ):
+        connector.connect()
+    assert not connector.connected
+
+
+def test_missing_driver_dependency(
+    connector: TeradataConnector,
+) -> None:
+    with (
+        patch(
+            "replay.connectors.teradata.import_module",
+            side_effect=ModuleNotFoundError(name="driver_dependency"),
+        ),
+        pytest.raises(ConnectorDependencyError),
+    ):
+        connector.connect()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ImportError("Import failed"),
+        OSError("Shared library unavailable"),
+    ],
+)
+def test_driver_import_failure(
+    connector: TeradataConnector,
+    error: Exception,
+) -> None:
+    with (
+        patch(
+            "replay.connectors.teradata.import_module",
+            side_effect=error,
+        ),
+        pytest.raises(ConnectorDependencyError),
+    ):
+        connector.connect()
