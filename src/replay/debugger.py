@@ -1,0 +1,388 @@
+import re
+from collections.abc import Iterable
+from pathlib import Path
+from time import perf_counter
+from types import TracebackType
+from typing import Any, Self
+
+import duckdb
+
+from replay.connectors.models import ExtractionResult
+from replay.engine import Engine
+from replay.exceptions import (
+    DebuggerClosedError,
+    DuplicateDatasetError,
+    ExecutionError,
+    InspectionError,
+    InternalTableReferenceError,
+    NoExecutionError,
+    ReservedDatasetNameError,
+    StageExecutionError,
+    StageNotFoundError,
+    UnregisteredDatasetError,
+    VerificationError,
+)
+from replay.metrics import Report, details, profiles
+from replay.models import DataPage, ExecutionResult, Operation, Stage, StageResult
+from replay.planner import Planner
+
+
+class Debugger:
+    """Orchestrates SQL transformation planning and execution."""
+
+    _SUPPORTED_EXTENSIONS = frozenset(
+        {
+            ".csv",
+            ".parquet",
+        }
+    )
+
+    _REFERENCE_TABLE = "expected_result"
+
+    _RESERVED_NAMES = frozenset(
+        {
+            "expected_result",
+        }
+    )
+
+    _RESERVED_PATTERN = re.compile(r"stage_\d+")
+
+    def __init__(self) -> None:
+        self._engine = Engine()
+        self._planner = Planner()
+        self._closed = False
+        self._datasets: dict[str, Path] = {}
+        self._result: ExecutionResult | None = None
+        self._metrics: dict[tuple[int, bool], Report] = {}
+
+    @property
+    def closed(self) -> bool:
+        """Whether the debugger has been closed."""
+        return self._closed
+
+    @property
+    def datasets(self) -> dict[str, Path]:
+        """Return a copy of the registered datasets."""
+        return self._datasets.copy()
+
+    @property
+    def result(self) -> ExecutionResult | None:
+        """Return the latest successful execution result."""
+        return self._result
+
+    def close(self) -> None:
+        """Release resources owned by debugger."""
+        if self._closed:
+            return
+
+        self._engine.close()
+        self._closed = True
+
+    def register(self, name: str, path: str | Path) -> None:
+        """Register a CSV or Parquet dataset"""
+        self._ensure_open()
+        self._validate_dataset_name(name)
+
+        path = Path(path).resolve()
+
+        self._engine.register(name, path)
+
+        self._datasets[name.lower()] = path
+
+    def register_extractions(self, results: Iterable[ExtractionResult]) -> None:
+        """Register extracted datasets together, rolling back on any failure."""
+        self._ensure_open()
+        previous = self._datasets.copy()
+        try:
+            with self._engine.transaction():
+                for result in results:
+                    self.register(result.table.qualified_name, result.path)
+        except BaseException:
+            self._datasets = previous
+            raise
+
+    def register_directory(
+        self,
+        path: str | Path,
+    ) -> tuple[str, ...]:
+        """Register supported datasets from a directory."""
+        self._ensure_open()
+
+        directory = Path(path).resolve()
+
+        if not directory.exists():
+            raise FileNotFoundError(directory)
+
+        if not directory.is_dir():
+            raise NotADirectoryError(directory)
+
+        registered: list[str] = []
+
+        for file in sorted(directory.iterdir()):
+            if not file.is_file():
+                continue
+
+            if file.suffix.lower() not in self._SUPPORTED_EXTENSIONS:
+                continue
+
+            name = file.stem
+            self.register(name, file)
+            registered.append(name.lower())
+
+        return tuple(registered)
+
+    def get_stage(self, stage_id: int) -> StageResult:
+        """Retrieve metadata for a stage in the latest execution."""
+        self._ensure_open()
+
+        if self._result is None:
+            raise NoExecutionError("No successful execution is available")
+
+        for result in self._result.stages:
+            if result.stage.id == stage_id:
+                return result
+
+        raise StageNotFoundError(stage_id)
+
+    def diagnostics(self, stage_id: int, *, columns: bool = False) -> Report:
+        """Cache local diagnostic reports for the current successful execution."""
+        current = self.get_stage(stage_id)
+        key = (stage_id, columns)
+        if key not in self._metrics:
+            previous = (
+                None if current.stage.starts_branch else self.get_stage(stage_id - 1)
+            )
+            try:
+                inspect = profiles if columns else details
+                self._metrics[key] = inspect(self._engine, current, previous)
+            except (duckdb.Error, ValueError, OverflowError) as exc:
+                raise InspectionError(
+                    f"Unable to inspect stage {stage_id}: {exc}"
+                ) from exc
+        return self._metrics[key]
+
+    def schema(
+        self,
+        stage_id: int,
+    ) -> tuple[tuple[str, str], ...]:
+        """Retrieve column names and types for a stage."""
+        result = self.get_stage(stage_id)
+
+        try:
+            return tuple(self._engine.schema(result.stage.output_table))
+
+        except duckdb.Error as exc:
+            raise InspectionError(
+                f"Failed to retrieve schema for stage {stage_id}: {exc}"
+            ) from exc
+
+    def preview(
+        self,
+        stage_id: int,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[tuple[Any, ...], ...]:
+        """Retrieve a subset of rows from a stage."""
+        result = self.get_stage(stage_id)
+
+        try:
+            return tuple(
+                self._engine.preview(
+                    result.stage.output_table,
+                    limit=limit,
+                    offset=offset,
+                    ordered=result.stage.operation == Operation.ORDER,
+                )
+            )
+
+        except duckdb.Error as exc:
+            raise InspectionError(f"Failed to preview stage {stage_id}: {exc}") from exc
+
+    def page(
+        self,
+        stage_id: int,
+        *,
+        page: int = 1,
+        page_size: int = 100,
+    ) -> DataPage:
+        """Retrieve a page of rows from a materialized stage."""
+        result = self.get_stage(stage_id)
+
+        if page < 1:
+            raise ValueError("Page must be positive")
+
+        if page_size < 1:
+            raise ValueError("Page size must be positive")
+
+        total_pages = (result.row_count + page_size - 1) // page_size
+
+        if page > max(1, total_pages):
+            raise ValueError(f"Page {page} is out of range")
+
+        offset = (page - 1) * page_size
+
+        rows = self.preview(stage_id, limit=page_size, offset=offset)
+
+        return DataPage(
+            stage_id=stage_id,
+            columns=result.columns,
+            rows=rows,
+            page=page,
+            page_size=page_size,
+            total_rows=result.row_count,
+        )
+
+    def run(
+        self, sql: str, *, verify: bool = True, dialect: str = "duckdb"
+    ) -> ExecutionResult:
+        """Plan, execute, and optionally verify a complete SQL transformation pipeline."""
+        self._ensure_open()
+
+        original_sql = sql
+        sql = self._planner.translate(sql, dialect=dialect)
+        stages, references = self._planner.plan_script(sql)
+        self._validate_sources(sql)
+
+        try:
+            with self._engine.transaction():
+                self._clear_execution()
+
+                results = tuple(self._execute_stage(stage) for stage in stages)
+
+                equivalent = (
+                    self._verify_script(references, results) if verify else None
+                )
+
+                result = ExecutionResult(
+                    original_sql=original_sql, stages=results, equivalent=equivalent
+                )
+        except duckdb.Error as exc:
+            raise ExecutionError(f"Pipeline execution failed: {exc}") from exc
+
+        self._result = result
+        self._metrics.clear()
+
+        return result
+
+    def __enter__(self) -> Self:
+        self._ensure_open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise DebuggerClosedError("Debugger is closed")
+
+    def _validate_dataset_name(self, name: str) -> None:
+        normalized = name.lower()
+
+        if self._is_reserved_name(normalized) or (
+            normalized.startswith("main.") and self._is_reserved_name(normalized[5:])
+        ):
+            raise ReservedDatasetNameError(f"Dataset name is reserved: {name!r}")
+
+        if normalized in self._datasets:
+            raise DuplicateDatasetError(f"Dataset is already registered: {name!r}")
+
+    def _execute_stage(self, stage: Stage) -> StageResult:
+        """Materialize a transformation stage and collect its metadata."""
+        self._ensure_open()
+
+        try:
+            start = perf_counter()
+
+            self._engine.materialize(
+                stage.output_table,
+                stage.sql,
+            )
+
+            execution_time_ms = (perf_counter() - start) * 1000
+
+            row_count = self._engine.count(stage.output_table)
+
+            columns = tuple(self._engine.columns(stage.output_table))
+
+        except duckdb.Error as exc:
+            raise StageExecutionError(
+                stage,
+                str(exc),
+            ) from exc
+
+        return StageResult(
+            stage=stage,
+            row_count=row_count,
+            columns=columns,
+            execution_time_ms=execution_time_ms,
+        )
+
+    def _verify_script(
+        self, references: dict[int, str], results: tuple[StageResult, ...]
+    ) -> bool:
+        """Check every statement and keep the final reference for inspection."""
+        equivalent = True
+        for stage_id, reference in references.items():
+            if not self._verify_equivalence(reference, results[stage_id - 1]):
+                equivalent = False
+            if stage_id != len(results):
+                self._engine.drop(self._REFERENCE_TABLE)
+        return equivalent
+
+    def _verify_equivalence(self, sql: str, final_stage: StageResult) -> bool:
+        """Compare the final stage against the original SQL."""
+        self._ensure_open()
+
+        try:
+            self._engine.materialize(
+                self._REFERENCE_TABLE,
+                sql,
+            )
+
+            return self._engine.equivalent(
+                final_stage.stage.output_table,
+                self._REFERENCE_TABLE,
+            )
+
+        except duckdb.Error as exc:
+            raise VerificationError(f"Result verification failed: {exc}") from exc
+
+    def _clear_execution(self) -> None:
+        """Remove tables belonging to the previous execution."""
+        if self._result is None:
+            return
+
+        for result in self._result.stages:
+            self._engine.drop(
+                result.stage.output_table,
+                if_exists=True,
+            )
+
+        self._engine.drop(self._REFERENCE_TABLE, if_exists=True)
+
+    def _validate_sources(self, sql: str) -> None:
+        """Ensure SQL references only registered datasets."""
+        for name in self._planner.sources(sql):
+            if self._is_reserved_name(name) or (
+                name.startswith("main.") and self._is_reserved_name(name[5:])
+            ):
+                raise InternalTableReferenceError(name)
+
+            if name not in self._datasets:
+                raise UnregisteredDatasetError(name)
+
+    @classmethod
+    def _is_reserved_name(cls, name: str) -> bool:
+        """Determine whether a name belongs to Replay internals"""
+        normalized = name.lower()
+
+        return (
+            normalized in cls._RESERVED_NAMES
+            or cls._RESERVED_PATTERN.fullmatch(normalized) is not None
+        )
