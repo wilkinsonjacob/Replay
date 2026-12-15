@@ -1,0 +1,266 @@
+"""On-demand diagnostics over the local DuckDB execution."""
+
+from typing import Any
+
+import sqlglot
+from sqlglot import exp
+
+from replay.engine import Engine
+from replay.models import Operation, StageResult
+
+Report = tuple[tuple[str, str], ...]
+
+
+def percent(value: float, total: float) -> str:
+    return f"{value / total:.2%}" if total else "N/A"
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _row(engine: Engine, sql: str) -> tuple[Any, ...]:
+    (result,) = engine.execute(sql).fetchall()
+    return result
+
+
+def _sql(query: exp.Expr) -> str:
+    return query.sql(dialect="duckdb")
+
+
+def _filters(engine: Engine, query: exp.Select, rows: int) -> Report:
+    where = query.args["where"].this
+    terms = list(where.flatten()) if isinstance(where, exp.And) else [where]
+    report = [("", "Filters in written order"), ("Starting rows", f"{rows:,}")]
+    query.set("expressions", [exp.Count(this=exp.Star())])
+    for i, term in enumerate(terms, 1):
+        query.set("where", exp.Where(this=exp.and_(*terms[:i])))
+        remaining = int(_row(engine, _sql(query))[0])
+        report.extend(
+            [
+                (f"Condition {i}", _sql(term)),
+                ("Removed", f"{rows - remaining:,}"),
+                ("Remaining", f"{remaining:,}"),
+            ]
+        )
+        rows = remaining
+    return tuple(report)
+
+
+def _groups(engine: Engine, query: exp.Select, rows: int) -> Report:
+    # Preserve SELECT aliases and positional GROUP BY expressions.
+    query.append("expressions", exp.Count(this=exp.Star()))
+    cols = ", ".join(f"v{i}" for i in range(len(query.expressions) - 1))
+    data = _row(
+        engine,
+        f"""
+        SELECT count(*), min(n), avg(n), max(n), count(*) FILTER (WHERE n=1),
+               count(*) FILTER (WHERE n BETWEEN 2 AND 10), count(*) FILTER (WHERE n BETWEEN 11 AND 100), count(*) FILTER (WHERE n>100)
+        FROM ({_sql(query)}) AS sizes({cols}, n)
+    """,
+    )
+    count, low, mean, high, single, small, medium, large = data
+    return (
+        ("", "Group sizes"),
+        ("Groups", f"{count:,}"),
+        ("Smallest", f"{low:,}" if count else "N/A"),
+        ("Mean", f"{mean:,.2f}" if count else "N/A"),
+        ("Largest", f"{high:,}" if count else "N/A"),
+        ("Reduction", percent(rows - count, rows)),
+        ("1 row", f"{single:,}"),
+        ("2-10 rows", f"{small:,}"),
+        ("11-100 rows", f"{medium:,}"),
+        ("101+ rows", f"{large:,}"),
+    )
+
+
+def _join(engine: Engine, query: exp.Select, left: int, output: int) -> Report:
+    join = query.args["joins"][-1]
+    table = join.this
+    alias = table.alias_or_name
+    is_left = bool(join.side)
+    right = exp.select("*").from_(table.copy())
+    if query.ctes:
+        right.set("with_", query.args["with_"].copy())
+    source = _sql(right)
+    right_count = int(_row(engine, f"SELECT count(*) FROM ({source})")[0])
+    # A semi join counts each input row once, even for duplicate or composite keys.
+    semi = query.copy()
+    last = semi.args["joins"][-1]
+    last.set("side", None)
+    last.set("kind", "SEMI")
+    matched = int(_row(engine, f"SELECT count(*) FROM ({_sql(semi)})")[0])
+    missed = left - matched
+    pairs = output - (missed if is_left else 0)
+    report = [
+        ("", "Join diagnostics"),
+        ("Join type", "LEFT" if is_left else "INNER"),
+        ("Predicate", _sql(join.args["on"])),
+        ("Left rows", f"{left:,}"),
+        ("Right rows", f"{right_count:,}"),
+        ("Matched left", f"{matched:,}"),
+        ("Unmatched left", f"{missed:,}"),
+        ("Match rate", percent(matched, left)),
+        ("Fanout rows", f"{pairs - matched:,}"),
+    ]
+    # Group the physical right-side keys only for direct equality predicates.
+    condition = join.args["on"]
+    terms = list(condition.flatten()) if isinstance(condition, exp.And) else [condition]
+    keys: list[str] = []
+    for term in terms:
+        if not isinstance(term, exp.EQ):
+            break
+        sides = (term.this, term.expression)
+        candidates = [
+            c
+            for c in sides
+            if isinstance(c, exp.Column) and c.table.lower() == alias.lower()
+        ]
+        if len(candidates) != 1 or not all(isinstance(c, exp.Column) for c in sides):
+            break
+        keys.append(_quote(candidates[0].name))
+    if len(keys) == len(terms):
+        nonnull = " AND ".join(f"{k} IS NOT NULL" for k in keys)
+        duplicates = _row(
+            engine,
+            f"SELECT count(*) FROM (SELECT 1 FROM ({source}) WHERE {nonnull} GROUP BY {', '.join(keys)} HAVING count(*)>1)",
+        )[0]
+        report.append(("Duplicate right keys", f"{duplicates:,}"))
+    else:
+        report.append(
+            ("Duplicate right keys", "N/A (requires qualified equality keys)")
+        )
+    # Count distinct physical right rows participating in the join.
+    if pairs:
+        marker = "__replay_match_id"
+        names = {r[0].lower() for r in engine.execute(f"DESCRIBE {source}").fetchall()}
+        while marker in names:
+            marker += "_"
+        numbered = exp.select("*", f"row_number() over () AS {marker}").from_(
+            table.copy()
+        )
+        join.set("this", numbered.subquery(alias=exp.to_identifier(alias, quoted=True)))
+        for column in join.args["on"].find_all(exp.Column):
+            if (
+                column.table.lower() == alias.lower()
+                and isinstance(table, exp.Table)
+                and column.db.lower() == table.db.lower()
+            ):
+                column.set("db", None)
+        join.set("side", None)
+        join.set("kind", "INNER")
+        query.set("expressions", [exp.column(marker, table=alias, quoted=True)])
+        used = int(
+            _row(engine, f"SELECT count(DISTINCT {marker}) FROM ({_sql(query)})")[0]
+        )
+        report.append(("Matched right", f"{used:,}"))
+        cardinality = (
+            ("many" if pairs > used else "one")
+            + "-to-"
+            + ("many" if pairs > matched else "one")
+        )
+    else:
+        cardinality = "N/A"
+    report.append(("Observed cardinality", cardinality))
+    return tuple(report)
+
+
+def details(
+    engine: Engine, current: StageResult, previous: StageResult | None
+) -> Report:
+    stage = current.stage
+    query = sqlglot.parse_one(stage.sql, read="duckdb")
+    report: Report = ()
+    if previous and isinstance(query, exp.Select):
+        rows = previous.row_count
+        if stage.operation == Operation.FILTER:
+            report = _filters(engine, query, rows)
+        elif stage.operation == Operation.AGGREGATE:
+            report = _groups(engine, query, rows)
+        elif stage.operation == Operation.JOIN:
+            report = _join(engine, query, rows, current.row_count)
+    size = engine.arrow_size(stage.output_table)
+    return (
+        *report,
+        ("", "Output size"),
+        ("Arrow estimate", f"{size:,} bytes"),
+        (
+            "Bytes per row",
+            f"{size / current.row_count:,.1f}" if current.row_count else "N/A",
+        ),
+    )
+
+
+def profiles(
+    engine: Engine, current: StageResult, previous: StageResult | None
+) -> Report:
+    report: list[tuple[str, str]] = []
+    rows = current.row_count
+    table = _quote(current.stage.output_table)
+    for name, dtype in engine.schema(current.stage.output_table):
+        col = _quote(name)
+        numeric = dtype.startswith(
+            (
+                "INT",
+                "UINT",
+                "BIGINT",
+                "SMALLINT",
+                "TINYINT",
+                "HUGEINT",
+                "UBIGINT",
+                "USMALLINT",
+                "UTINYINT",
+                "UHUGEINT",
+                "DOUBLE",
+                "FLOAT",
+                "DECIMAL",
+            )
+        )
+        extras = f", avg({col}), median({col}), stddev_pop({col})" if numeric else ""
+        if dtype == "VARCHAR":
+            extras = f", count(*) FILTER (WHERE {col} = '')"
+        valid, distinct, low, high, *stats = _row(
+            engine,
+            f"""
+            SELECT count({col}), count(DISTINCT {col}), min({col}), max({col}) {extras}
+            FROM {table}
+        """,
+        )
+        nulls = rows - valid
+        report.extend(
+            [
+                ("", f"{name}  /  {dtype}"),
+                ("NULLs", f"{nulls:,} ({percent(nulls, rows)})"),
+                ("Distinct", f"{distinct:,}"),
+                ("Unique / non-null", percent(distinct, valid)),
+            ]
+        )
+        if previous and name in previous.columns:
+            before = _row(
+                engine,
+                f"SELECT count(*) - count({col}) FROM {_quote(previous.stage.output_table)}",
+            )[0]
+            report.append(("NULL count change", f"{nulls - before:+,}"))
+        elif previous:
+            report.append(("New column NULLs", f"{nulls:,}"))
+        if valid:
+            report.extend([("Minimum", str(low)), ("Maximum", str(high))])
+            if numeric:
+                report.extend(
+                    (label, f"{value:,.4g}")
+                    for label, value in zip(
+                        ("Mean", "Median", "Std dev (pop.)"), stats, strict=True
+                    )
+                )
+            top = engine.execute(
+                f"SELECT {col}, count(*) FROM {table} WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 3"
+            ).fetchall()
+            report.append(
+                (
+                    "Most frequent",
+                    ", ".join(f"{str(value)[:48]!r} ({n:,})" for value, n in top),
+                )
+            )
+        if dtype == "VARCHAR":
+            report.append(("Empty strings", f"{stats[0]:,}"))
+    return tuple(report)
