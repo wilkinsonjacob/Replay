@@ -1342,3 +1342,469 @@ def test_debugger_verify_after_close() -> None:
 
     with pytest.raises(DebuggerClosedError):
         debugger._verify_equivalence(sql, result)
+
+
+def test_debugger_run_twice(csv_file: Path) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        first = debugger.run("SELECT * FROM flights")
+
+        second = debugger.run("SELECT origin FROM flights")
+
+        assert first is not second
+        assert debugger.result is second
+
+        assert first.equivalent is True
+        assert second.equivalent is True
+
+        assert second.stages[-1].columns == ("origin",)
+
+
+def test_debugger_run_same_query_twice(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        sql = "SELECT * FROM flights"
+
+        first = debugger.run(sql)
+        second = debugger.run(sql)
+
+        assert first.equivalent is True
+        assert second.equivalent is True
+
+        assert first.stages[-1].row_count == second.stages[-1].row_count
+
+
+def test_debugger_run_removes_obsolete_stages(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert len(result.stages) == 1
+
+        for table in ("stage_02", "stage_03"):
+            with pytest.raises(duckdb.CatalogException):
+                debugger._engine.count(table)
+
+
+def test_debugger_run_longer_pipeline(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        result = debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        assert len(result.stages) == 3
+
+        assert [stage.row_count for stage in result.stages] == [2, 1, 1]
+
+
+def test_debugger_run_disables_verification(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        result = debugger.run(
+            "SELECT * FROM flights",
+            verify=False,
+        )
+
+        assert result.equivalent is None
+
+        with pytest.raises(duckdb.CatalogException):
+            debugger._engine.count("expected_result")
+
+
+def test_debugger_run_enables_verification(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run(
+            "SELECT * FROM flights",
+            verify=False,
+        )
+
+        result = debugger.run(
+            "SELECT * FROM flights",
+            verify=True,
+        )
+
+        assert result.equivalent is True
+
+        assert debugger._engine.count("expected_result") == 2
+
+
+def test_debugger_run_preserves_datasets(
+    csv_file: Path,
+    parquet_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.register("airports", parquet_file)
+
+        datasets = debugger.datasets
+
+        debugger.run("SELECT * FROM flights")
+        debugger.run("SELECT * FROM airports")
+
+        assert debugger.datasets == datasets
+
+        assert debugger._engine.count("flights") == 2
+        assert debugger._engine.count("airports") == 2
+
+
+def test_debugger_failed_run_removes_partial_stages(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(StageExecutionError):
+            debugger.run("""
+                SELECT *
+                FROM flights
+                WHERE missing_column > 100
+            """)
+
+        assert debugger.result is None
+
+        for table in ("stage_01", "stage_02"):
+            with pytest.raises(duckdb.CatalogException):
+                debugger._engine.count(table)
+
+
+def test_debugger_run_recovers_after_failure(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(StageExecutionError):
+            debugger.run("""
+                SELECT *
+                FROM flights
+                WHERE missing_column > 100
+            """)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert result.equivalent is True
+        assert result.stages[-1].row_count == 2
+
+
+def test_debugger_failed_run_preserves_result(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        previous = debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(StageExecutionError):
+            debugger.run("""
+                SELECT *
+                FROM flights
+                WHERE missing_column > 100
+            """)
+
+        assert debugger.result is previous
+
+
+def test_debugger_failed_run_restores_tables(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        previous = debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        with pytest.raises(StageExecutionError):
+            debugger.run("""
+                SELECT missing_column
+                FROM flights
+            """)
+
+        assert debugger.result is previous
+
+        assert debugger._engine.count("stage_01") == 2
+        assert debugger._engine.count("stage_02") == 1
+
+        assert debugger._engine.preview("stage_03") == [
+            ("JFK",),
+        ]
+
+
+def test_debugger_failed_run_restores_reference(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT origin FROM flights")
+
+        previous = sorted(debugger._engine.preview("expected_result"))
+
+        with pytest.raises(StageExecutionError):
+            debugger.run("""
+                SELECT missing_column
+                FROM flights
+            """)
+
+        assert sorted(debugger._engine.preview("expected_result")) == previous
+
+
+@pytest.mark.parametrize(
+    ("sql", "exception"),
+    [
+        ("", InvalidSQLError),
+        ("SELECT * FROM (", InvalidSQLError),
+        (
+            "SELECT * FROM flights LIMIT 1",
+            UnsupportedSQLError,
+        ),
+    ],
+)
+def test_debugger_planning_failure_preserves_result(
+    csv_file: Path,
+    sql: str,
+    exception: type[Exception],
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        previous = debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(exception):
+            debugger.run(sql)
+
+        assert debugger.result is previous
+        assert debugger._engine.count("stage_01") == 2
+
+
+def test_debugger_failed_run_preserves_datasets(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(StageExecutionError):
+            debugger.run("""
+                SELECT missing_column
+                FROM flights
+            """)
+
+        assert debugger.datasets == {
+            "flights": csv_file.resolve(),
+        }
+
+        assert sorted(debugger._engine.preview("flights")) == [
+            (1001, "ATL", 180),
+            (1002, "JFK", 200),
+        ]
+
+
+def test_debugger_execution_error_contains_stage(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(StageExecutionError) as exc:
+            debugger.run("""
+                SELECT *
+                FROM flights
+                WHERE missing_column > 100
+            """)
+
+        error = exc.value
+
+        assert error.stage.id == 2
+        assert error.stage.operation == Operation.FILTER
+        assert error.stage.name == "Filter rows"
+
+        assert "missing_column" in error.stage.sql
+
+
+def test_debugger_execution_error_preserves_cause(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(StageExecutionError) as exc:
+            debugger.run("""
+                SELECT missing_column
+                FROM flights
+            """)
+
+        assert isinstance(
+            exc.value.__cause__,
+            duckdb.BinderException,
+        )
+
+
+def test_debugger_execution_error_message(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(
+            StageExecutionError,
+            match=r"Stage 2 \(Project columns\) failed",
+        ):
+            debugger.run("""
+                SELECT missing_column
+                FROM flights
+            """)
+
+
+def test_debugger_verification_error(
+    csv_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_verification(
+        self: Engine,
+        left: str,
+        right: str,
+    ) -> bool:
+        raise duckdb.BinderException("Simulated verification error")
+
+    monkeypatch.setattr(
+        Engine,
+        "equivalent",
+        fail_verification,
+    )
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(VerificationError) as exc:
+            debugger.run("SELECT * FROM flights")
+
+        assert isinstance(
+            exc.value.__cause__,
+            duckdb.BinderException,
+        )
+
+        assert debugger.result is None
+
+
+def test_debugger_verification_error_rolls_back(
+    csv_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_verification(
+        self: Engine,
+        left: str,
+        right: str,
+    ) -> bool:
+        raise duckdb.BinderException("Simulated verification error")
+
+    monkeypatch.setattr(
+        Engine,
+        "equivalent",
+        fail_verification,
+    )
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(VerificationError):
+            debugger.run("SELECT * FROM flights")
+
+        for table in ("stage_01", "expected_result"):
+            with pytest.raises(duckdb.CatalogException):
+                debugger._engine.count(table)
+
+
+def test_debugger_verification_error_preserves_result(
+    csv_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_verification(
+        self: Engine,
+        left: str,
+        right: str,
+    ) -> bool:
+        raise duckdb.BinderException("Simulated verification error")
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        previous = debugger.run("SELECT * FROM flights")
+
+        monkeypatch.setattr(
+            Engine,
+            "equivalent",
+            fail_verification,
+        )
+
+        with pytest.raises(VerificationError):
+            debugger.run("SELECT origin FROM flights")
+
+        assert debugger.result is previous
+
+        assert debugger._engine.columns("stage_01") == [
+            "flight_id",
+            "origin",
+            "passengers",
+        ]
+
+
+def test_debugger_equivalence_mismatch_commits(
+    csv_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def always_false(
+        self: Engine,
+        left: str,
+        right: str,
+    ) -> bool:
+        return False
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        monkeypatch.setattr(
+            Engine,
+            "equivalent",
+            always_false,
+        )
+
+        result = debugger.run("SELECT origin FROM flights")
+
+        assert result.equivalent is False
+        assert debugger.result is result
+
+        assert debugger._engine.columns("stage_02") == ["origin"]
