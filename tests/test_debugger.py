@@ -461,3 +461,507 @@ def test_debugger_independent_datasets(
         second.register("flights", csv_file)
 
         assert first.datasets == second.datasets
+
+
+def test_debugger_execute_scan(csv_file: Path) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stage = Planner().plan("SELECT * FROM flights")[0]
+
+        result = debugger._execute_stage(stage)
+
+        assert isinstance(result, StageResult)
+        assert result.stage == stage
+        assert result.row_count == 2
+        assert result.columns == (
+            "flight_id",
+            "origin",
+            "passengers",
+        )
+        assert result.execution_time_ms >= 0
+
+
+def test_debugger_execute_join(
+    csv_file: Path,
+    parquet_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.register("airports", parquet_file)
+
+        stages = Planner().plan("""
+            SELECT *
+            FROM flights AS f
+            LEFT JOIN airports AS a
+                ON f.origin = a.airport_code
+        """)
+
+        result = debugger._execute_stage(stages[1])
+
+        assert result.stage.operation == Operation.JOIN
+        assert result.row_count == 2
+
+        assert result.columns == (
+            "flight_id",
+            "origin",
+            "passengers",
+            "airport_code",
+            "region",
+        )
+
+
+def test_debugger_execute_filter(csv_file: Path) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stages = Planner().plan("""
+            SELECT *
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        result = debugger._execute_stage(stages[1])
+
+        assert result.stage.operation == Operation.FILTER
+        assert result.row_count == 1
+
+        assert result.columns == (
+            "flight_id",
+            "origin",
+            "passengers",
+        )
+
+
+def test_debugger_execute_aggregate(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stages = Planner().plan("""
+            SELECT
+                COUNT(*) AS flights,
+                SUM(passengers) AS total
+            FROM flights
+        """)
+
+        result = debugger._execute_stage(stages[1])
+
+        assert result.stage.operation == Operation.AGGREGATE
+        assert result.row_count == 1
+        assert result.columns == ("flights", "total")
+
+
+def test_debugger_execute_project(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stages = Planner().plan("""
+            SELECT
+                origin,
+                passengers * 2 AS adjusted
+            FROM flights
+        """)
+
+        result = debugger._execute_stage(stages[1])
+
+        assert result.stage.operation == Operation.PROJECT
+        assert result.row_count == 2
+        assert result.columns == ("origin", "adjusted")
+
+
+def test_debugger_execute_empty_stage(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stages = Planner().plan("""
+            SELECT *
+            FROM flights
+            WHERE passengers > 1000
+        """)
+
+        result = debugger._execute_stage(stages[1])
+
+        assert result.row_count == 0
+
+        assert result.columns == (
+            "flight_id",
+            "origin",
+            "passengers",
+        )
+
+        assert result.execution_time_ms >= 0
+
+
+def test_debugger_execute_stage_timing(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stage = Planner().plan("SELECT * FROM flights")[0]
+
+        result = debugger._execute_stage(stage)
+
+        assert isinstance(result.execution_time_ms, float)
+        assert result.execution_time_ms >= 0
+
+
+def test_debugger_execute_missing_table() -> None:
+    with Debugger() as debugger:
+        stage = Planner().plan("SELECT * FROM missing_table")[0]
+
+        with pytest.raises(StageExecutionError) as exc:
+            debugger._execute_stage(stage)
+
+        assert isinstance(exc.value.__cause__, duckdb.CatalogException)
+
+
+def test_debugger_execute_invalid_sql() -> None:
+    with Debugger() as debugger:
+        stage = Stage(
+            id=1,
+            operation=Operation.SCAN,
+            name="Invalid stage",
+            sql="SELECT * FROM (",
+            output_table="stage_01",
+        )
+
+        with pytest.raises(StageExecutionError) as exc:
+            debugger._execute_stage(stage)
+
+        assert isinstance(
+            exc.value.__cause__,
+            duckdb.ParserException,
+        )
+
+
+def test_debugger_execute_stage_after_close() -> None:
+    debugger = Debugger()
+    debugger.close()
+
+    stage = Planner().plan("SELECT * FROM flights")[0]
+
+    with pytest.raises(DebuggerClosedError):
+        debugger._execute_stage(stage)
+
+
+def test_debugger_execute_multiple_stages(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stages = Planner().plan("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        results = [debugger._execute_stage(stage) for stage in stages]
+
+        assert len(results) == 3
+
+        assert [result.row_count for result in results] == [2, 1, 1]
+
+        assert [result.stage.operation for result in results] == [
+            Operation.SCAN,
+            Operation.FILTER,
+            Operation.PROJECT,
+        ]
+
+        assert results[-1].columns == ("origin",)
+
+
+def test_debugger_execute_stage_materializes_table(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        stage = Planner().plan("SELECT * FROM flights")[0]
+
+        debugger._execute_stage(stage)
+
+        assert debugger._engine.count(stage.output_table) == 2
+
+        assert sorted(debugger._engine.preview(stage.output_table)) == [
+            (1001, "ATL", 180),
+            (1002, "JFK", 200),
+        ]
+
+
+def test_debugger_initial_result() -> None:
+    with Debugger() as debugger:
+        assert debugger.result is None
+
+
+def test_debugger_run_scan(csv_file: Path) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert isinstance(result, ExecutionResult)
+        assert len(result.stages) == 1
+        assert result.stages[0].row_count == 2
+
+        assert result.stages[0].stage.operation == Operation.SCAN
+
+
+def test_debugger_run_preserves_sql(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        sql = """
+            SELECT origin
+            FROM flights
+        """
+
+        result = debugger.run(sql)
+
+        assert result.original_sql == sql
+
+
+def test_debugger_run_stores_result(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert debugger.result is result
+
+
+def test_debugger_run_unverified_equivalence(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT * FROM flights", verify=False)
+
+        assert result.equivalent is None
+
+
+def test_debugger_run_projection_pipeline(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("""
+            SELECT origin, passengers * 2 AS adjusted
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        assert [stage.stage.operation for stage in result.stages] == [
+            Operation.SCAN,
+            Operation.FILTER,
+            Operation.PROJECT,
+        ]
+
+        assert [stage.row_count for stage in result.stages] == [2, 1, 1]
+
+        assert result.stages[-1].columns == (
+            "origin",
+            "adjusted",
+        )
+
+
+def test_debugger_run_aggregate_pipeline(
+    csv_file: Path,
+    parquet_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.register("airports", parquet_file)
+
+        result = debugger.run("""
+            SELECT
+                a.region,
+                SUM(f.passengers) AS total
+            FROM flights AS f
+            LEFT JOIN airports AS a
+                ON f.origin = a.airport_code
+            WHERE f.passengers > 100
+            GROUP BY a.region
+        """)
+
+        assert [stage.stage.operation for stage in result.stages] == [
+            Operation.SCAN,
+            Operation.JOIN,
+            Operation.FILTER,
+            Operation.AGGREGATE,
+        ]
+
+        assert [stage.row_count for stage in result.stages] == [2, 2, 2, 2]
+
+        assert result.stages[-1].columns == (
+            "region",
+            "total",
+        )
+
+
+def test_debugger_run_stage_order(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        assert [stage.stage.id for stage in result.stages] == [1, 2, 3]
+
+        assert [stage.stage.output_table for stage in result.stages] == [
+            "stage_01",
+            "stage_02",
+            "stage_03",
+        ]
+
+
+def test_debugger_run_preserves_intermediate_tables(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        for stage in result.stages:
+            assert debugger._engine.count(stage.stage.output_table) == stage.row_count
+
+        assert debugger._engine.preview("stage_03") == [
+            ("JFK",),
+        ]
+
+
+def test_debugger_run_execution_timings(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        assert all(stage.execution_time_ms >= 0 for stage in result.stages)
+
+
+def test_debugger_run_empty_result(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 1000
+        """)
+
+        assert [stage.row_count for stage in result.stages] == [2, 0, 0]
+
+        assert result.stages[-1].columns == ("origin",)
+
+
+def test_debugger_run_invalid_sql() -> None:
+    with Debugger() as debugger:
+        with pytest.raises(InvalidSQLError):
+            debugger.run("SELECT * FROM (")
+
+        assert debugger.result is None
+
+
+def test_debugger_run_unsupported_sql() -> None:
+    with Debugger() as debugger:
+        with pytest.raises(UnsupportedSQLError):
+            debugger.run("SELECT * FROM flights LIMIT 10")
+
+        assert debugger.result is None
+
+
+def test_debugger_run_empty_sql() -> None:
+    with Debugger() as debugger:
+        with pytest.raises(InvalidSQLError):
+            debugger.run("")
+
+        assert debugger.result is None
+
+
+def test_debugger_run_missing_dataset() -> None:
+    with Debugger() as debugger:
+        with pytest.raises(UnregisteredDatasetError) as exc:
+            debugger.run("SELECT * FROM missing_table")
+
+        assert exc.value.name == "missing_table"
+        assert exc.value.__cause__ is None
+        assert debugger.result is None
+
+
+def test_debugger_run_intermediate_failure(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(StageExecutionError) as exc:
+            debugger.run("""
+                SELECT *
+                FROM flights
+                WHERE nonexistent_column > 100
+            """)
+
+        assert isinstance(exc.value.__cause__, duckdb.BinderException)
+
+        assert debugger.result is None
+
+
+def test_debugger_run_after_close() -> None:
+    debugger = Debugger()
+    debugger.close()
+
+    with pytest.raises(DebuggerClosedError):
+        debugger.run("SELECT * FROM flights")
+
+
+def test_debugger_independent_execution_results(
+    csv_file: Path,
+) -> None:
+    with Debugger() as first, Debugger() as second:
+        first.register("flights", csv_file)
+        second.register("flights", csv_file)
+
+        first_result = first.run("SELECT * FROM flights")
+
+        second_result = second.run("""
+            SELECT *
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        assert first.result is first_result
+        assert second.result is second_result
+
+        assert first_result.stages[-1].row_count == 2
+        assert second_result.stages[-1].row_count == 1
