@@ -1808,3 +1808,655 @@ def test_debugger_equivalence_mismatch_commits(
         assert debugger.result is result
 
         assert debugger._engine.columns("stage_02") == ["origin"]
+
+
+def test_debugger_get_stage(csv_file: Path) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT origin FROM flights")
+
+        stage = debugger.get_stage(2)
+
+        assert stage is result.stages[1]
+        assert stage.stage.operation == Operation.PROJECT
+        assert stage.columns == ("origin",)
+        assert stage.row_count == 2
+
+
+def test_debugger_get_multiple_stages(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        for stage in result.stages:
+            assert debugger.get_stage(stage.stage.id) is stage
+
+
+@pytest.mark.parametrize("stage_id", [-1, 0, 2, 100])
+def test_debugger_get_missing_stage(
+    csv_file: Path,
+    stage_id: int,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(StageNotFoundError) as exc:
+            debugger.get_stage(stage_id)
+
+        assert exc.value.stage_id == stage_id
+
+
+def test_debugger_get_stage_without_execution() -> None:
+    with Debugger() as debugger, pytest.raises(NoExecutionError):
+        debugger.get_stage(1)
+
+
+def test_debugger_get_stage_after_close() -> None:
+    debugger = Debugger()
+    debugger.close()
+
+    with pytest.raises(DebuggerClosedError):
+        debugger.get_stage(1)
+
+
+def test_debugger_schema(csv_file: Path) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        assert debugger.schema(1) == (
+            ("flight_id", "BIGINT"),
+            ("origin", "VARCHAR"),
+            ("passengers", "BIGINT"),
+        )
+
+
+def test_debugger_schema_projection(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT origin FROM flights")
+
+        assert debugger.schema(2) == (("origin", "VARCHAR"),)
+
+
+def test_debugger_schema_empty_stage(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("""
+            SELECT *
+            FROM flights
+            WHERE passengers > 1000
+        """)
+
+        assert debugger.schema(2) == debugger.schema(1)
+
+
+def test_debugger_schema_missing_stage(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(StageNotFoundError):
+            debugger.schema(2)
+
+
+def test_debugger_schema_without_execution() -> None:
+    with Debugger() as debugger, pytest.raises(NoExecutionError):
+        debugger.schema(1)
+
+
+def test_debugger_schema_after_close() -> None:
+    debugger = Debugger()
+    debugger.close()
+
+    with pytest.raises(DebuggerClosedError):
+        debugger.schema(1)
+
+
+def test_debugger_preview(csv_file: Path) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        assert sorted(debugger.preview(1)) == [
+            (1001, "ATL", 180),
+            (1002, "JFK", 200),
+        ]
+
+
+def test_debugger_preview_limit(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        assert len(debugger.preview(1, limit=1)) == 1
+
+
+def test_debugger_preview_offset(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        assert len(debugger.preview(1, offset=1)) == 1
+
+
+def test_debugger_preview_offset_beyond_rows(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        assert debugger.preview(1, offset=100) == ()
+
+
+def test_debugger_preview_empty_stage(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("""
+            SELECT *
+            FROM flights
+            WHERE passengers > 1000
+        """)
+
+        assert debugger.preview(2) == ()
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_debugger_preview_invalid_limit(
+    csv_file: Path,
+    limit: int,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(ValueError):
+            debugger.preview(1, limit=limit)
+
+
+def test_debugger_preview_invalid_offset(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(ValueError):
+            debugger.preview(1, offset=-1)
+
+
+def test_debugger_preview_missing_stage(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(StageNotFoundError):
+            debugger.preview(2)
+
+
+def test_debugger_preview_without_execution() -> None:
+    with Debugger() as debugger, pytest.raises(NoExecutionError):
+        debugger.preview(1)
+
+
+def test_debugger_preview_after_close() -> None:
+    debugger = Debugger()
+    debugger.close()
+
+    with pytest.raises(DebuggerClosedError):
+        debugger.preview(1)
+
+
+@pytest.fixture
+def paginated_csv(tmp_path: Path) -> Path:
+    path = tmp_path / "numbers.csv"
+
+    content = "value\n" + "\n".join(str(value) for value in range(1, 26))
+
+    path.write_text(
+        content + "\n",
+        encoding="utf-8",
+    )
+
+    return path
+
+
+def test_debugger_page_first(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        result = debugger.page(
+            1,
+            page=1,
+            page_size=10,
+        )
+
+        assert isinstance(result, DataPage)
+        assert result.stage_id == 1
+        assert result.columns == ("value",)
+        assert result.page == 1
+        assert result.page_size == 10
+        assert result.total_rows == 25
+        assert result.total_pages == 3
+        assert len(result.rows) == 10
+        assert result.has_next is True
+        assert result.has_previous is False
+
+
+def test_debugger_page_middle(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        result = debugger.page(
+            1,
+            page=2,
+            page_size=10,
+        )
+
+        assert len(result.rows) == 10
+        assert result.offset == 10
+        assert result.has_next is True
+        assert result.has_previous is True
+
+
+def test_debugger_page_last(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        result = debugger.page(
+            1,
+            page=3,
+            page_size=10,
+        )
+
+        assert len(result.rows) == 5
+        assert result.offset == 20
+        assert result.has_next is False
+        assert result.has_previous is True
+
+
+def test_debugger_page_single(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        result = debugger.page(
+            1,
+            page_size=100,
+        )
+
+        assert result.total_pages == 1
+        assert len(result.rows) == 25
+        assert result.has_next is False
+        assert result.has_previous is False
+
+
+def test_debugger_page_exact_boundary(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        result = debugger.page(
+            1,
+            page=5,
+            page_size=5,
+        )
+
+        assert result.total_pages == 5
+        assert len(result.rows) == 5
+        assert result.has_next is False
+
+
+def test_debugger_page_empty_stage(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+
+        debugger.run("""
+            SELECT *
+            FROM numbers
+            WHERE value > 100
+        """)
+
+        result = debugger.page(2)
+
+        assert result.rows == ()
+        assert result.total_rows == 0
+        assert result.total_pages == 0
+        assert result.page == 1
+        assert result.columns == ("value",)
+        assert result.has_next is False
+        assert result.has_previous is False
+
+
+@pytest.mark.parametrize("number", [-1, 0, 4, 100])
+def test_debugger_page_invalid_number(
+    paginated_csv: Path,
+    number: int,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        with pytest.raises(ValueError):
+            debugger.page(
+                1,
+                page=number,
+                page_size=10,
+            )
+
+
+@pytest.mark.parametrize("size", [-1, 0])
+def test_debugger_page_invalid_size(
+    paginated_csv: Path,
+    size: int,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        with pytest.raises(ValueError):
+            debugger.page(1, page_size=size)
+
+
+def test_debugger_page_empty_out_of_range(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+
+        debugger.run("""
+            SELECT *
+            FROM numbers
+            WHERE value > 100
+        """)
+
+        with pytest.raises(ValueError):
+            debugger.page(2, page=2)
+
+
+def test_debugger_page_defaults(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        result = debugger.page(1)
+
+        assert result.page == 1
+        assert result.page_size == 100
+        assert result.total_rows == 25
+
+
+def test_debugger_page_missing_stage(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+
+        with pytest.raises(StageNotFoundError):
+            debugger.page(2)
+
+
+def test_debugger_page_without_execution() -> None:
+    with Debugger() as debugger, pytest.raises(NoExecutionError):
+        debugger.page(1)
+
+
+def test_debugger_page_after_close() -> None:
+    debugger = Debugger()
+    debugger.close()
+
+    with pytest.raises(DebuggerClosedError):
+        debugger.page(1)
+
+
+def test_debugger_inspect_latest_execution(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        assert debugger.preview(3) == (("JFK",),)
+
+        assert debugger.schema(3) == (("origin", "VARCHAR"),)
+
+        assert debugger.page(3).total_rows == 1
+
+
+def test_debugger_inspect_obsolete_stage(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT origin FROM flights")
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(StageNotFoundError):
+            debugger.preview(2)
+
+
+def test_debugger_inspect_after_failed_execution(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("""
+            SELECT origin
+            FROM flights
+            WHERE passengers > 180
+        """)
+
+        previous = debugger.page(3)
+
+        with pytest.raises(StageExecutionError):
+            debugger.run("""
+                SELECT missing_column
+                FROM flights
+            """)
+
+        assert debugger.page(3) == previous
+
+
+def test_debugger_inspect_unverified_execution(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run(
+            "SELECT * FROM flights",
+            verify=False,
+        )
+
+        assert result.equivalent is None
+        assert debugger.page(1).total_rows == 2
+
+
+def test_debugger_inspect_equivalence_mismatch(
+    csv_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def always_false(
+        self: Engine,
+        left: str,
+        right: str,
+    ) -> bool:
+        return False
+
+    monkeypatch.setattr(
+        Engine,
+        "equivalent",
+        always_false,
+    )
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert result.equivalent is False
+        assert debugger.page(1).total_rows == 2
+
+
+def test_debugger_schema_database_error(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        debugger._engine.drop("stage_01")
+
+        with pytest.raises(InspectionError) as exc:
+            debugger.schema(1)
+
+        assert isinstance(
+            exc.value.__cause__,
+            duckdb.CatalogException,
+        )
+
+
+def test_debugger_preview_database_error(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.run("SELECT * FROM flights")
+
+        debugger._engine.drop("stage_01")
+
+        with pytest.raises(InspectionError) as exc:
+            debugger.preview(1)
+
+        assert isinstance(
+            exc.value.__cause__,
+            duckdb.CatalogException,
+        )
+
+
+def test_debugger_pages_reconstruct_result(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+        first = debugger.page(1, page_size=7)
+        rows = tuple(
+            row
+            for number in range(1, first.total_pages + 1)
+            for row in debugger.page(
+                1,
+                page=number,
+                page_size=7,
+            ).rows
+        )
+        assert rows == debugger.preview(1)
+        assert len(rows) == 25
+
+
+def test_debugger_pages_do_not_overlap(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+        first = debugger.page(1, page=1, page_size=10)
+        second = debugger.page(1, page=2, page_size=10)
+        third = debugger.page(1, page=3, page_size=10)
+        assert set(first.rows).isdisjoint(second.rows)
+        assert set(first.rows).isdisjoint(third.rows)
+        assert set(second.rows).isdisjoint(third.rows)
+
+
+def test_debugger_page_repeatable(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("SELECT * FROM numbers")
+        expected = debugger.page(
+            1,
+            page=2,
+            page_size=5,
+        )
+        for _ in range(5):
+            assert (
+                debugger.page(
+                    1,
+                    page=2,
+                    page_size=5,
+                )
+                == expected
+            )
+
+
+def test_debugger_page_preserves_duplicates(
+    paginated_csv: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("numbers", paginated_csv)
+        debugger.run("""
+           SELECT 1 AS value
+           FROM numbers
+       """)
+        first = debugger.page(2, page=1, page_size=10)
+        second = debugger.page(2, page=2, page_size=10)
+        third = debugger.page(2, page=3, page_size=10)
+        assert first.rows == ((1,),) * 10
+        assert second.rows == ((1,),) * 10
+        assert third.rows == ((1,),) * 5
+        assert first.total_rows == 25
