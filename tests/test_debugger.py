@@ -2460,3 +2460,514 @@ def test_debugger_page_preserves_duplicates(
         assert second.rows == ((1,),) * 10
         assert third.rows == ((1,),) * 5
         assert first.total_rows == 25
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "stage_01",
+        "stage_02",
+        "stage_99",
+        "stage_100",
+        "stage_1",
+        "STAGE_01",
+        "Stage_01",
+        "expected_result",
+        "EXPECTED_RESULT",
+    ],
+)
+def test_debugger_rejects_internal_sources(
+    name: str,
+) -> None:
+
+    with Debugger() as debugger:
+        with pytest.raises(InternalTableReferenceError) as exc:
+            debugger.run(f'SELECT * FROM "{name}"')
+
+        assert exc.value.name == name.lower()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "missing",
+        "airports",
+        "unknown_table",
+        "duckdb_tables",
+    ],
+)
+def test_debugger_rejects_unregistered_sources(
+    name: str,
+) -> None:
+
+    with Debugger() as debugger:
+        with pytest.raises(UnregisteredDatasetError) as exc:
+            debugger.run(f'SELECT * FROM "{name}"')
+
+        assert exc.value.name == name
+
+
+def test_debugger_rejects_unregistered_join(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(UnregisteredDatasetError) as exc:
+            debugger.run("""
+
+                SELECT *
+
+                FROM flights AS f
+
+                LEFT JOIN airports AS a
+
+                    ON f.origin = a.airport_code
+
+            """)
+
+        assert exc.value.name == "airports"
+
+
+def test_debugger_rejects_internal_join(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(InternalTableReferenceError):
+            debugger.run("""
+
+                SELECT *
+
+                FROM flights AS f
+
+                JOIN stage_01 AS s
+
+                    ON f.flight_id = s.flight_id
+
+            """)
+
+
+def test_debugger_rejects_previous_stage_reference(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(InternalTableReferenceError):
+            debugger.run("SELECT * FROM stage_01")
+
+
+def test_debugger_rejects_reference_table(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(InternalTableReferenceError):
+            debugger.run("SELECT * FROM expected_result")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM flights",
+        "SELECT * FROM FLIGHTS",
+        'SELECT * FROM "Flights"',
+        "SELECT * FROM flights AS f",
+        "SELECT f.origin FROM flights AS f",
+    ],
+)
+def test_debugger_accepts_registered_sources(
+    csv_file: Path,
+    sql: str,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run(sql)
+
+        assert result.equivalent is True
+
+        assert result.stages[-1].row_count == 2
+
+
+def test_debugger_accepts_self_join(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("""
+
+            SELECT f1.flight_id
+
+            FROM flights AS f1
+
+            JOIN flights AS f2
+
+                ON f1.flight_id = f2.flight_id
+
+        """)
+
+        assert result.equivalent is True
+
+        assert result.stages[-1].row_count == 2
+
+
+def test_debugger_accepts_registered_join(
+    csv_file: Path,
+    parquet_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.register("airports", parquet_file)
+
+        result = debugger.run("""
+
+            SELECT f.origin, a.region
+
+            FROM flights AS f
+
+            JOIN airports AS a
+
+                ON f.origin = a.airport_code
+
+        """)
+
+        assert result.equivalent is True
+
+        assert result.stages[-1].row_count == 2
+
+
+def test_debugger_source_validation_without_verification(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(UnregisteredDatasetError):
+            debugger.run(
+                "SELECT * FROM missing",
+                verify=False,
+            )
+
+
+def test_debugger_source_validation_preserves_result(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        previous = debugger.run("SELECT * FROM flights")
+
+        with pytest.raises(UnregisteredDatasetError):
+            debugger.run("SELECT * FROM missing")
+
+        assert debugger.result is previous
+
+
+def test_debugger_source_validation_preserves_data(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        previous = debugger.page(1)
+
+        with pytest.raises(InternalTableReferenceError):
+            debugger.run("SELECT * FROM stage_01")
+
+        assert debugger.page(1) == previous
+
+
+def test_debugger_source_validation_preserves_datasets(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        previous = debugger.datasets
+
+        with pytest.raises(UnregisteredDatasetError):
+            debugger.run("SELECT * FROM missing")
+
+        assert debugger.datasets == previous
+
+
+def test_debugger_recovers_from_source_validation_error(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        with pytest.raises(UnregisteredDatasetError):
+            debugger.run("SELECT * FROM missing")
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert result.equivalent is True
+
+
+def test_debugger_source_validation_error_hierarchy() -> None:
+
+    assert issubclass(
+        UnregisteredDatasetError,
+        SourceValidationError,
+    )
+
+    assert issubclass(
+        InternalTableReferenceError,
+        SourceValidationError,
+    )
+
+
+def test_debugger_internal_reference_before_execution() -> None:
+
+    with Debugger() as debugger:
+        with pytest.raises(InternalTableReferenceError):
+            debugger.run("SELECT * FROM stage_01")
+
+        assert debugger.result is None
+
+
+def test_debugger_register_missing_source_and_retry(
+    csv_file: Path,
+) -> None:
+
+    with Debugger() as debugger:
+        sql = "SELECT * FROM flights"
+
+        with pytest.raises(UnregisteredDatasetError):
+            debugger.run(sql)
+
+        debugger.register("flights", csv_file)
+
+        result = debugger.run(sql)
+
+        assert result.equivalent is True
+
+        assert result.stages[-1].row_count == 2
+
+
+def test_debugger_qualified_sources(tmp_path: Path) -> None:
+    for schema, value in (("ops", 1), ("ref", 2)):
+        pq.write_table(pa.table({"id": [value]}), tmp_path / f"{schema}.parquet")
+    with Debugger() as debugger:
+        debugger.register("ops.t", tmp_path / "ops.parquet")
+        debugger.register("ref.t", tmp_path / "ref.parquet")
+        result = debugger.run("select a.id from ops.t a join ref.t b on a.id < b.id")
+        assert result is not None
+
+
+def result_for(path: Path, schema: str, value: int) -> ExtractionResult:
+    pq.write_table(pa.table({"id": [value]}), path)
+    return ExtractionResult(
+        table=TableReference("flights", schema),
+        path=path,
+        row_count=1,
+        columns=("id",),
+        size_bytes=path.stat().st_size,
+        elapsed_seconds=0,
+    )
+
+
+def test_register_extractions_supports_same_table_name_in_different_schemas(
+    tmp_path: Path,
+) -> None:
+    first = result_for(tmp_path / "one.parquet", "ops", 1)
+    second = result_for(tmp_path / "two.parquet", "ref", 2)
+    with Debugger() as debugger:
+        debugger.register_extractions([first, second])
+        result = debugger.run(
+            "select a.id from ops.flights a join ref.flights b on a.id < b.id"
+        )
+        assert result is not None
+        assert set(debugger.datasets) == {"ops.flights", "ref.flights"}
+
+
+def test_register_extractions_rolls_back_on_duplicate(tmp_path: Path) -> None:
+    first = result_for(tmp_path / "one.parquet", "ops", 1)
+    with Debugger() as debugger:
+        with pytest.raises(DuplicateDatasetError):
+            debugger.register_extractions([first, first])
+        assert debugger.datasets == {}
+        debugger.register_extractions([first])
+        assert set(debugger.datasets) == {"ops.flights"}
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "teradata"])
+def test_chained_ctes(csv_file: Path, dialect: str) -> None:
+    value = "ZEROIFNULL(passengers)" if dialect == "teradata" else "passengers"
+    sql = f"""
+        WITH busy AS (
+            SELECT origin, {value} AS pax FROM ops.flights WHERE passengers > 100
+        ), totals AS (
+            SELECT origin, SUM(pax) AS seats FROM busy GROUP BY origin
+        )
+        SELECT a.origin, b.seats FROM totals a JOIN totals b ON a.origin = b.origin
+    """
+    with Debugger() as debugger:
+        debugger.register("ops.flights", csv_file)
+        result = debugger.run(sql, dialect=dialect)
+        assert result.equivalent is True
+        assert [s.stage.id for s in result.stages] == list(range(1, 9))
+        assert result.stages[1].stage.name == "busy | Filter rows"
+        assert result.stages[4].stage.name == "totals | Aggregate rows"
+        assert sorted(debugger.preview(8)) == [("ATL", 180), ("JFK", 200)]
+
+
+@pytest.mark.parametrize("kind", ["LEFT", "INNER"])
+def test_join_diagnostics(tmp_path: Path, kind: str) -> None:
+    a = tmp_path / "a.csv"
+    b = tmp_path / "b.csv"
+    a.write_text("id\n1\n1\n2\n3\n", encoding="utf8")
+    b.write_text("id,city\n1,A\n1,B\n2,C\n4,D\n", encoding="utf8")
+    with Debugger() as d:
+        d.register("a", a)
+        d.register("ops.b", b)
+        d.run(f"SELECT * FROM a {kind} JOIN ops.b b ON a.id=b.id")
+        report = dict(d.diagnostics(2))
+        assert report["Matched left"] == "3"
+        assert report["Unmatched left"] == "1"
+        assert report["Match rate"] == "75.00%"
+        assert report["Fanout rows"] == "2"
+        assert report["Duplicate right keys"] == "1"
+        assert report["Observed cardinality"] == "many-to-many"
+        assert dict(d.diagnostics(2, columns=True))["New column NULLs"] == (
+            "1" if kind == "LEFT" else "0"
+        )
+
+
+def test_metric_cache_filters_and_groups(csv_file: Path) -> None:
+    with Debugger() as d:
+        d.register("flights", csv_file)
+        d.run(
+            "SELECT origin, count(*) FROM flights WHERE passengers > 150 AND (origin='ATL' OR passengers > 300) GROUP BY origin"
+        )
+        report = d.diagnostics(2)
+        assert report is d.diagnostics(2)
+        assert [v for k, v in report if k == "Remaining"] == ["2", "1"]
+        assert dict(d.diagnostics(3))["1 row"] == "1"
+        assert dict(d.diagnostics(1, columns=True))["Mean"] == "190"
+        d.run("SELECT * FROM flights WHERE passengers < 0")
+        assert dict(d.diagnostics(2))["Remaining"] == "0"
+        assert dict(d.diagnostics(2, columns=True))["NULLs"] == "0 (N/A)"
+        d.run(
+            "SELECT origin, COUNT(*) FROM flights WHERE passengers < 0 GROUP BY origin"
+        )
+        assert dict(d.diagnostics(3))["1 row"] == "0"
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "teradata"])
+def test_analytic_pipeline_and_order(csv_file: Path, dialect: str) -> None:
+    sql = """
+        SELECT DISTINCT origin, COUNT(*) AS n,
+            ROW_NUMBER() OVER (ORDER BY SUM(passengers) DESC) AS ranking
+        FROM flights GROUP BY origin HAVING COUNT(*) >= 1
+        QUALIFY ranking <= 2 ORDER BY ranking
+    """
+    with Debugger() as d:
+        d.register("flights", csv_file)
+        result = d.run(sql, dialect=dialect)
+        assert result.equivalent is True
+        assert [r.stage.operation for r in result.stages] == [
+            Operation.SCAN,
+            Operation.AGGREGATE,
+            Operation.HAVING,
+            Operation.WINDOW,
+            Operation.QUALIFY,
+            Operation.DISTINCT,
+            Operation.ORDER,
+        ]
+        assert d.page(7, page_size=1).rows == (("JFK", 1, 1),)
+        assert d.page(7, page_size=1, page=2).rows == (("ATL", 1, 2),)
+
+
+def test_qualify_hidden_window(csv_file: Path) -> None:
+    with Debugger() as d:
+        d.register("flights", csv_file)
+        result = d.run(
+            "SELECT origin FROM flights QUALIFY ROW_NUMBER() OVER (ORDER BY passengers DESC) = 1"
+        )
+        assert result.stages[1].columns == ("origin", "_qualify_1")
+        assert result.stages[2].columns == ("origin",)
+        assert d.preview(3) == (("JFK",),)
+
+
+@pytest.mark.parametrize(("keyword", "rows"), [("UNION", 2), ("UNION ALL", 4)])
+def test_union_and_subqueries(csv_file: Path, keyword: str, rows: int) -> None:
+    sql = f"""
+        SELECT origin FROM (SELECT origin FROM flights) AS f
+        {keyword}
+        SELECT origin FROM flights a WHERE EXISTS
+            (SELECT 1 FROM flights b WHERE b.flight_id=a.flight_id)
+        ORDER BY origin DESC
+    """
+    with Debugger() as d:
+        d.register("flights", csv_file)
+        result = d.run(sql)
+        assert result.equivalent
+        assert result.stages[-1].row_count == rows
+        assert d.preview(len(result.stages))[0] == ("JFK",)
+        for stage in result.stages:
+            assert dict(d.diagnostics(stage.stage.id))["Arrow estimate"]
+
+
+def test_recursive_pipeline() -> None:
+    sql = """WITH RECURSIVE nums(n) AS (
+        SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5
+    ) SELECT n FROM nums ORDER BY n DESC"""
+    with Debugger() as d:
+        result = d.run(sql, dialect="teradata")
+        assert result.equivalent
+        assert [s.stage.operation for s in result.stages[:2]] == [
+            Operation.SEED,
+            Operation.RECURSIVE,
+        ]
+        assert d.preview(len(result.stages)) == ((5,), (4,), (3,), (2,), (1,))
+
+
+def test_volatile_script_is_local(csv_file: Path) -> None:
+    sql = """
+        CREATE MULTISET VOLATILE TABLE vt AS (
+            SELECT flight_id, ZEROIFNULL(passengers) AS pax FROM ops.flights
+        ) WITH DATA PRIMARY INDEX (flight_id) ON COMMIT PRESERVE ROWS;
+        CREATE VOLATILE TABLE totals AS (SELECT SUM(pax) AS n FROM vt)
+        WITH DATA NO PRIMARY INDEX ON COMMIT PRESERVE ROWS;
+        SELECT * FROM vt;
+        SELECT * FROM totals;
+    """
+    with Debugger() as d:
+        d.register("ops.flights", csv_file)
+        result = d.run(sql, dialect="teradata")
+        assert result.equivalent
+        assert result.original_sql == sql
+        assert d.preview(len(result.stages)) == ((380,),)
+        assert d.preview(len(result.stages) - 1) == ((1001, 180), (1002, 200))
+        with pytest.raises(UnregisteredDatasetError):
+            d.run("SELECT * FROM vt")
+        with pytest.raises(StageExecutionError):
+            d.run("SELECT * FROM ops.flights; SELECT missing FROM ops.flights")
+        assert d.result is result
+        assert d.preview(len(result.stages)) == ((380,),)
