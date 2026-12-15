@@ -965,3 +965,380 @@ def test_debugger_independent_execution_results(
 
         assert first_result.stages[-1].row_count == 2
         assert second_result.stages[-1].row_count == 1
+
+
+def test_debugger_run_default_verification(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert result.equivalent is True
+
+
+def test_debugger_run_explicit_verification(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run(
+            "SELECT * FROM flights",
+            verify=True,
+        )
+
+        assert result.equivalent is True
+
+
+def test_debugger_run_materializes_reference_table(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run("SELECT * FROM flights")
+
+        assert debugger._engine.count("expected_result") == 2
+
+        assert sorted(debugger._engine.preview("expected_result")) == [
+            (1001, "ATL", 180),
+            (1002, "JFK", 200),
+        ]
+
+
+def test_debugger_run_skips_reference_table(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        debugger.run(
+            "SELECT * FROM flights",
+            verify=False,
+        )
+
+        with pytest.raises(duckdb.CatalogException):
+            debugger._engine.count("expected_result")
+
+
+def test_debugger_verification_not_in_stages(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert len(result.stages) == 1
+
+        assert result.stages[0].stage.operation == (Operation.SCAN)
+
+        assert result.equivalent is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # SCAN
+        "SELECT * FROM flights",
+        # PROJECT
+        "SELECT origin FROM flights",
+        # FILTER
+        """
+        SELECT *
+        FROM flights
+        WHERE passengers > 180
+        """,
+        # Calculated projection
+        """
+        SELECT
+            origin,
+            passengers * 2 AS adjusted
+        FROM flights
+        """,
+        # Global aggregation
+        """
+        SELECT COUNT(*) AS flights
+        FROM flights
+        """,
+        # Grouped aggregation
+        """
+        SELECT
+            origin,
+            SUM(passengers) AS total
+        FROM flights
+        GROUP BY origin
+        """,
+        # INNER JOIN
+        """
+        SELECT *
+        FROM flights AS f
+        INNER JOIN airports AS a
+            ON f.origin = a.airport_code
+        """,
+        # LEFT JOIN
+        """
+        SELECT *
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        """,
+        # Complete pipeline
+        """
+        SELECT
+            a.region,
+            SUM(f.passengers) AS total
+        FROM flights AS f
+        LEFT JOIN airports AS a
+            ON f.origin = a.airport_code
+        WHERE f.passengers > 100
+        GROUP BY a.region
+        """,
+        # Empty result
+        """
+        SELECT *
+        FROM flights
+        WHERE passengers > 1000
+        """,
+        # Empty global aggregation
+        """
+        SELECT
+            COUNT(*) AS flights,
+            SUM(passengers) AS total
+        FROM flights
+        WHERE passengers > 1000
+        """,
+        # Duplicate result rows
+        """
+        SELECT 1 AS value
+        FROM flights
+        """,
+        # NULL result values
+        """
+        SELECT NULL AS value
+        FROM flights
+        """,
+    ],
+)
+def test_debugger_run_equivalent_queries(
+    csv_file: Path,
+    parquet_file: Path,
+    sql: str,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+        debugger.register("airports", parquet_file)
+
+        result = debugger.run(sql)
+
+        assert result.equivalent is True
+
+
+def test_debugger_verify_modified_values(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        sql = "SELECT * FROM flights"
+        stage = Planner().plan(sql)[0]
+
+        result = debugger._execute_stage(stage)
+
+        debugger._engine.execute("""
+            UPDATE stage_01
+            SET passengers = passengers + 1
+        """)
+
+        assert (
+            debugger._verify_equivalence(
+                sql,
+                result,
+            )
+            is False
+        )
+
+
+def test_debugger_verify_missing_rows(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        sql = "SELECT * FROM flights"
+        stage = Planner().plan(sql)[0]
+
+        result = debugger._execute_stage(stage)
+
+        debugger._engine.execute("""
+            DELETE FROM stage_01
+            WHERE flight_id = 1001
+        """)
+
+        assert (
+            debugger._verify_equivalence(
+                sql,
+                result,
+            )
+            is False
+        )
+
+
+def test_debugger_verify_additional_rows(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        sql = "SELECT * FROM flights"
+        stage = Planner().plan(sql)[0]
+
+        result = debugger._execute_stage(stage)
+
+        debugger._engine.execute("""
+            INSERT INTO stage_01
+            VALUES (1003, 'LAX', 175)
+        """)
+
+        assert (
+            debugger._verify_equivalence(
+                sql,
+                result,
+            )
+            is False
+        )
+
+
+def test_debugger_verify_different_schema(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        sql = "SELECT * FROM flights"
+        stage = Planner().plan(sql)[0]
+
+        result = debugger._execute_stage(stage)
+
+        debugger._engine.execute("""
+            ALTER TABLE stage_01
+            RENAME COLUMN origin TO airport
+        """)
+
+        assert (
+            debugger._verify_equivalence(
+                sql,
+                result,
+            )
+            is False
+        )
+
+
+def test_debugger_verify_duplicate_mismatch(
+    csv_file: Path,
+) -> None:
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        sql = "SELECT * FROM flights"
+        stage = Planner().plan(sql)[0]
+
+        result = debugger._execute_stage(stage)
+
+        debugger._engine.execute("""
+            DELETE FROM stage_01
+            WHERE flight_id = 1002
+        """)
+
+        debugger._engine.execute("""
+            INSERT INTO stage_01
+            SELECT *
+            FROM flights
+            WHERE flight_id = 1001
+        """)
+
+        assert debugger._engine.count("stage_01") == 2
+
+        assert (
+            debugger._verify_equivalence(
+                sql,
+                result,
+            )
+            is False
+        )
+
+
+def test_debugger_run_equivalence_failure(
+    csv_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def always_false(
+        self: Engine,
+        left: str,
+        right: str,
+    ) -> bool:
+        return False
+
+    monkeypatch.setattr(
+        Engine,
+        "equivalent",
+        always_false,
+    )
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run("SELECT * FROM flights")
+
+        assert result.equivalent is False
+        assert debugger.result is result
+        assert len(result.stages) == 1
+        assert result.stages[0].row_count == 2
+
+
+def test_debugger_run_does_not_verify_when_disabled(
+    csv_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_verification(
+        self: Engine,
+        left: str,
+        right: str,
+    ) -> bool:
+        raise AssertionError("Verification should not have been called")
+
+    monkeypatch.setattr(
+        Engine,
+        "equivalent",
+        unexpected_verification,
+    )
+
+    with Debugger() as debugger:
+        debugger.register("flights", csv_file)
+
+        result = debugger.run(
+            "SELECT * FROM flights",
+            verify=False,
+        )
+
+        assert result.equivalent is None
+
+
+def test_debugger_verify_after_close() -> None:
+    debugger = Debugger()
+    debugger.close()
+
+    sql = "SELECT * FROM flights"
+    stage = Planner().plan(sql)[0]
+
+    result = StageResult(
+        stage=stage,
+        row_count=0,
+        columns=(),
+        execution_time_ms=0.0,
+    )
+
+    with pytest.raises(DebuggerClosedError):
+        debugger._verify_equivalence(sql, result)
