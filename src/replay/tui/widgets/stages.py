@@ -1,0 +1,158 @@
+import sqlglot
+from rich.text import Text
+from sqlglot import exp
+from textual.binding import Binding
+from textual.widgets import OptionList
+from textual.widgets.option_list import Option
+
+from replay.models import Operation, Stage, StageResult
+
+
+def describe_stage(stage: Stage) -> str:
+    query = sqlglot.parse_one(stage.sql, read="duckdb")
+    if stage.operation == Operation.ORDER:
+        keys = query.args["order"].expressions
+        return "Order by " + ", ".join(str(k) for k in keys)
+    if stage.operation == Operation.WINDOW:
+        functions = dict.fromkeys(
+            str(w.this.sql_name())
+            for w in query.find_all(exp.Window)
+            if isinstance(w.this, exp.Func) and w.find_ancestor(exp.Select) is query
+        )
+        return "Window " + ", ".join(functions)
+    if stage.operation in (Operation.QUALIFY, Operation.HAVING):
+        return str(query.args[stage.operation.value])
+    if not isinstance(query, exp.Select) or stage.operation in (
+        Operation.BRANCH,
+        Operation.UNION,
+        Operation.DISTINCT,
+        Operation.SEED,
+        Operation.RECURSIVE,
+    ):
+        return stage.name.removeprefix(f"{stage.cte_name} | ")
+    if stage.operation == Operation.PROJECT:
+        count = len(query.expressions)
+        if any(item.is_star for item in query.expressions):
+            return "Select wildcard columns"
+        return f"Select {count} column{'s' if count != 1 else ''}"
+    if stage.operation == Operation.FILTER:
+        predicate = query.args["where"].this
+        assert isinstance(predicate, exp.Expr)
+        if isinstance(predicate, exp.And):
+            return f"Filter by {len(list(predicate.flatten()))} conditions"
+        condition = predicate.sql(dialect="duckdb")
+        return (
+            f"Filter {condition}"
+            if len(condition) <= 52
+            else "Filter rows by condition"
+        )
+    if stage.operation == Operation.AGGREGATE:
+        group = query.args.get("group")
+        if not group:
+            return "Aggregate all rows"
+        assert isinstance(group, exp.Group)
+        keys = group.expressions
+        if len(keys) > 2:
+            return f"Group by {len(keys)} keys"
+        names = ", ".join(key.sql(dialect="duckdb") for key in keys)
+        return f"Group by {names}"
+    if stage.operation == Operation.JOIN:
+        join = query.args["joins"][-1]
+        table = join.this
+        action = "Left join" if join.side else "Inner join"
+    else:
+        table = query.args["from_"].this
+        action = "Scan"
+    if isinstance(table, exp.Subquery):
+        return f"{action} subquery {table.alias}"
+    if not table.db and any(c.alias.lower() == table.name.lower() for c in query.ctes):
+        if any(
+            c.alias.lower() == table.name.lower() and c.args.get("materialized")
+            for c in query.ctes
+        ):
+            return f"{'Read' if action == 'Scan' else action} volatile {table.name}"
+        action = "Read CTE" if action == "Scan" else action + " CTE"
+    alias = f" ({table.alias})" if table.alias else ""
+    return f"{action} {table.name}{alias}"
+
+
+class StageNavigator(OptionList):
+    """Navigable stages grouped by the SELECT that produced them."""
+
+    BINDINGS = [
+        Binding("left", "fold(True)", show=False),
+        Binding("right", "fold(False)", show=False),
+    ]
+
+    def load(self, stages: tuple[StageResult, ...]) -> None:
+        self._titles = {r.stage.id: describe_stage(r.stage) for r in stages}
+        self._groups: dict[str, list[StageResult]] = {}
+        self._membership: dict[str, str] = {}
+        self._closed_groups: set[str] = set()
+        for result in stages:
+            stage = result.stage
+            group = stage.scope or (
+                f"CTE: {stage.cte_name}" if stage.cte_name else "Main Query"
+            )
+            self._groups.setdefault(group, []).append(result)
+            self._membership[str(stage.id)] = group
+        self._rebuild()
+        if stages:
+            self.reveal(stages[0].stage.id)
+
+    def stage_title(self, stage_id: int) -> str:
+        return self._titles[stage_id]
+
+    def _rebuild(self) -> None:
+        self.clear_options()
+        for group, results in self._groups.items():
+            if len(self._groups) > 1:
+                closed = group in self._closed_groups
+                marker = "▶ " if closed else "▼ "
+                self.add_option(
+                    Option(Text(marker + group, style="bold cyan"), id=group)
+                )
+                if closed:
+                    continue
+            for result in results:
+                stage = result.stage
+                label = Text(f"{stage.id:02d} ", style="bold cyan")
+                title = Text(self.stage_title(stage.id), style="bold")
+                title.truncate(26, overflow="ellipsis")
+                label.append_text(title)
+                label.append(f"\n   {result.row_count:,} rows", style="dim")
+                self.add_option(Option(label, id=str(stage.id)))
+
+    def reveal(self, stage_id: int) -> None:
+        group = self._membership[str(stage_id)]
+        if group in self._closed_groups:
+            self._closed_groups.remove(group)
+            self._rebuild()
+        self.highlighted = self.get_option_index(str(stage_id))
+
+    def action_fold(self, closed: bool) -> None:
+        if self.highlighted is None or len(self._groups) < 2:
+            return
+        key = self.get_option_at_index(self.highlighted).id
+        if key is None:
+            return
+        group = self._membership.get(key, key)
+        if closed == (group in self._closed_groups):
+            return
+        if closed:
+            self._closed_groups.add(group)
+        else:
+            self._closed_groups.remove(group)
+        self._rebuild()
+        self.highlighted = self.get_option_index(group)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id in self._groups:
+            self.action_fold(event.option_id not in self._closed_groups)
+
+    @property
+    def selected_stage_id(self) -> int | None:
+        if self.highlighted is None:
+            return None
+        option = self.get_option_at_index(self.highlighted)
+        return int(option.id) if option.id and option.id.isdecimal() else None
