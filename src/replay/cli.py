@@ -1,0 +1,368 @@
+import re
+import sys
+from datetime import date as calendar_date
+from datetime import timedelta
+from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated
+
+import typer
+from rich.console import Console
+
+from replay.config import TableSettings, load_config
+from replay.connectors import ExtractionManager, TeradataConnector
+from replay.connectors.discovery import discover_sources
+from replay.connectors.predicates import build_extraction_query
+from replay.debugger import Debugger
+from replay.exceptions import ReplayError
+from replay.planner import Planner
+from replay.snapshots import check_destination, load_snapshot, save_snapshot
+from replay.tui import ReplayApp
+from replay.tui.extraction import ExtractionApp, Preparation
+
+app = typer.Typer(
+    name="replay",
+    help="An interactive SQL pipeline debugger.",
+    no_args_is_help=True,
+    add_completion=False,
+    pretty_exceptions_enable=False,
+)
+
+stderr = Console(stderr=True)
+
+
+def _interactive() -> bool:
+    return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+
+def version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"Replay {version('replay')}")
+        raise typer.Exit()
+
+
+@app.callback()
+def root(
+    show_version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=version_callback,
+            is_eager=True,
+            help="Display the installed version.",
+        ),
+    ] = False,
+) -> None:
+    """Inspect and debug SQL transformations locally."""
+
+
+def _rules(
+    columns: list[str], predicates: list[str], full: list[str]
+) -> dict[str, TableSettings]:
+    def assignments(items: list[str]) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for item in items:
+            key, _, value = item.partition("=")
+            key = key.strip().lower()
+            if not key or not value.strip() or key in result:
+                raise ValueError("Expected a unique TABLE=VALUE per option")
+            result[key] = value.strip()
+        return result
+
+    dates = assignments(columns)
+    filters = assignments(predicates)
+    whole = {name.lower() for name in full}
+    return {
+        key: TableSettings(dates.get(key), filters.get(key), key in whole)
+        for key in dates.keys() | filters.keys() | whole
+    }
+
+
+@app.command()
+def debug(
+    sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Path to the SQL file to debug.",
+        ),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory containing CSV and Parquet datasets.",
+        ),
+    ] = None,
+    source: Annotated[str, typer.Option(help="local or teradata")] = "local",
+    config: Path | None = None,
+    host: str | None = None,
+    secret_name: str | None = None,
+    database: str | None = None,
+    date: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    lookback: Annotated[
+        str | None, typer.Option(help="Calendar days including today, e.g. 7d")
+    ] = None,
+    date_column: Annotated[
+        list[str] | None, typer.Option(help="TABLE=COLUMN (repeatable)")
+    ] = None,
+    predicate: Annotated[
+        list[str] | None, typer.Option(help="TABLE=CONDITION (repeatable)")
+    ] = None,
+    full_table: Annotated[
+        list[str] | None, typer.Option(help="Allow an unfiltered TABLE (repeatable)")
+    ] = None,
+    table: Annotated[
+        list[str] | None,
+        typer.Option(help="Explicit source TABLE (repeat for every query source)"),
+    ] = None,
+    max_rows: int | None = None,
+    max_total_rows: int | None = None,
+    max_total_bytes: int | None = None,
+    batch_size: int | None = None,
+    max_concurrent_tables: int | None = None,
+    timeout_seconds: int | None = None,
+    dry_run: bool = False,
+    save_to: Annotated[
+        Path | None,
+        typer.Option(
+            "--save-snapshot", help="Save extracted tables to a new directory."
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None, typer.Option(help="Replay saved Teradata tables offline.")
+    ] = None,
+    page_size: Annotated[
+        int,
+        typer.Option(
+            "--page-size",
+            min=1,
+            help="Number of rows displayed per page.",
+        ),
+    ] = 100,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify/--no-verify",
+            help="Verify the final result against the original SQL.",
+        ),
+    ] = True,
+) -> None:
+    """Execute a SQL pipeline and launch the interactive debugger."""
+
+    options: dict[str, object] = dict(
+        host=host,
+        secret_name=secret_name,
+        database=database,
+        max_rows_per_table=max_rows,
+        max_total_rows=max_total_rows,
+        max_total_bytes=max_total_bytes,
+        batch_size=batch_size,
+        max_concurrent_tables=max_concurrent_tables,
+        timeout_seconds=timeout_seconds,
+        since=since,
+        until=until,
+    )
+    overrides = {k: v for k, v in options.items() if v is not None}
+    if source not in ("local", "teradata"):
+        raise typer.BadParameter("Expected --source local or teradata")
+    if snapshot is not None and (data is not None or source != "local"):
+        raise typer.BadParameter("Use --snapshot without --source teradata or --data")
+    if save_to is not None and source != "teradata":
+        raise typer.BadParameter("--save-snapshot requires --source teradata")
+    if source == "local" and data is None and snapshot is None:
+        raise typer.BadParameter("Local debugging requires --data")
+    if source == "teradata" and data is not None:
+        raise typer.BadParameter("Cannot combine --data and --source teradata")
+    if source == "local" and (
+        overrides
+        or any(
+            x is not None
+            for x in (config, date, lookback, date_column, predicate, full_table, table)
+        )
+    ):
+        raise typer.BadParameter("Extraction options require --source teradata")
+
+    def remote(sql: str, debugger: Debugger) -> None:
+        if (
+            sum(
+                (
+                    date is not None,
+                    lookback is not None,
+                    since is not None or until is not None,
+                )
+            )
+            > 1
+        ):
+            raise ValueError("Choose --date, --lookback or --since/--until")
+        if date is not None:
+            overrides.update(since=date, until=date)
+        if lookback is not None:
+            if not re.fullmatch(r"[1-9][0-9]*d", lookback):
+                raise ValueError("Expected --lookback like 7d")
+            today = calendar_date.today()
+            days = int(lookback[:-1])
+            if days > today.toordinal():
+                raise ValueError("Lookback exceeds supported date range")
+            overrides.update(since=today - timedelta(days=days - 1), until=today)
+        settings = load_config(config, overrides=overrides)
+        planner = Planner()
+        translated = planner.translate(sql)
+        planner.plan(translated)
+        sources = discover_sources(sql)
+        for item in sources:
+            for part in (item.name, item.schema):
+                if part is not None and not re.fullmatch(
+                    r"[a-zA-Z_][a-zA-Z0-9_]*", part
+                ):
+                    raise ValueError(f"Unsupported debugger identifier: {part}")
+        names = {s.qualified_name.lower() for s in sources}
+        if table and {t.lower() for t in table} != names:
+            raise ValueError("--table must match all query sources")
+        rules = _rules(date_column or [], predicate or [], full_table or [])
+        if unknown := rules.keys() - names:
+            raise ValueError(
+                f"Unknown table in extraction options: {', '.join(sorted(unknown))}. "
+                f"Use the names from the SQL: {', '.join(sorted(names))}."
+            )
+        for key, rule in rules.items():
+            base = settings.tables.get(key)
+            if base and not rule.full_table:
+                rules[key] = TableSettings(
+                    date_column=rule.date_column or base.date_column,
+                    predicate=rule.predicate or base.predicate,
+                )
+        requests = [
+            settings.request(s, rules.get(s.qualified_name.lower())) for s in sources
+        ]
+        if any(x is not None for x in (date, since, until, lookback)) and not any(
+            r.date_column for r in requests
+        ):
+            raise ValueError("Date filtering requires --date-column TABLE=COLUMN")
+        queries = [build_extraction_query(r) for r in requests]
+        if save_to is not None:
+            check_destination(save_to)
+        if dry_run:
+            if save_to is not None:
+                typer.echo(f"Snapshot destination: {save_to}")
+            typer.echo(f"Teradata dry run | {settings.limits}")
+            for request, query in zip(requests, queries, strict=True):
+                typer.echo(
+                    f"{request.table.qualified_name} ({'FULL TABLE' if request.full_table else 'filtered'})"
+                )
+                typer.echo(query.sql)
+                if query.parameters:
+                    typer.echo(", ".join(map(str, query.parameters)))
+            typer.echo(f"DuckDB: {translated}")
+            return
+        state = Preparation(sources)
+
+        with TemporaryDirectory(prefix="replay-") as directory:
+
+            def prepare() -> None:
+                state.check()
+                with TeradataConnector(settings.teradata_config()) as connector:
+                    state.phase("Extracting source tables")
+                    results = ExtractionManager(connector, settings.limits).extract(
+                        requests,
+                        Path(directory),
+                        on_progress=state.update,
+                        cancel_event=state.cancel,
+                    )
+                state.phase("Registering local datasets")
+                debugger.register_extractions(results)
+                state.phase("Executing transformation stages")
+                debugger.run(sql, verify=verify, dialect="teradata")
+                state.check()
+                if save_to is not None:
+                    state.phase("Saving snapshot")
+                    save_snapshot(save_to, results, state.check)
+
+            if _interactive():
+                ExtractionApp(state, prepare).prepare()
+            else:
+                prepare()
+            if save_to is not None:
+                typer.echo(f"Saved snapshot: {save_to}")
+            ReplayApp(debugger, page_size=page_size).run()
+
+    def run_debugger() -> None:
+        sql = sql_file.read_text(encoding="utf-8")
+
+        if not sql.strip():
+            raise ValueError("SQL file is empty")
+
+        with Debugger() as debugger:
+            if snapshot is not None:
+                planner = Planner()
+                translated = planner.translate(sql)
+                planner.plan(translated)
+                tables = load_snapshot(snapshot)
+                available = {r.table.qualified_name.lower() for r in tables}
+                missing = set(planner.sources(translated)) - available
+                if missing:
+                    raise ValueError(
+                        f"Missing snapshot tables: {', '.join(sorted(missing))}"
+                    )
+                if dry_run:
+                    for result in tables:
+                        typer.echo(
+                            f"{result.table.qualified_name}: {result.row_count:,} rows, {result.size_bytes:,} bytes"
+                        )
+                    typer.echo(f"DuckDB: {translated}")
+                    return
+                debugger.register_extractions(tables)
+                debugger.run(sql, verify=verify, dialect="teradata")
+                ReplayApp(debugger, page_size=page_size).run()
+                return
+            if data is None:
+                remote(sql, debugger)
+                return
+            if dry_run:
+                for name in Planner().sources(sql):
+                    typer.echo(f"Local source: {name} in {data}")
+                return
+            datasets = debugger.register_directory(data)
+
+            if not datasets:
+                raise ValueError("No CSV or Parquet datasets found")
+
+            debugger.run(sql, verify=verify)
+
+            ReplayApp(
+                debugger,
+                page_size=page_size,
+            ).run()
+
+    try:
+        run_debugger()
+    except (ReplayError, OSError, ValueError) as exc:
+        stderr.print(
+            "Error:",
+            str(exc),
+            style="bold red",
+            markup=False,
+        )
+        raise typer.Exit(code=1) from exc
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()
