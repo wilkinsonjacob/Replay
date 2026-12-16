@@ -1,0 +1,245 @@
+"""Live preparation view for remote debugging."""
+
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event, Lock
+from time import monotonic
+
+from rich.filesize import decimal
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.events import Resize
+from textual.widgets import Footer, Header, Static
+
+from replay.connectors import (
+    ExtractionCancelledError,
+    ExtractionProgress,
+    ExtractionStatus,
+    TableReference,
+)
+from replay.exceptions import ReplayError
+
+
+def _bar(width: int, percentage: float | None, elapsed: float, color: str) -> Text:
+    """Sweep a highlight across the track when the row count is unknown."""
+    width = max(1, width)
+    if percentage is None:
+        span = min(width, max(3, width // 5))
+        start = round((width - span) * (1 - abs(elapsed % 2 - 1)))
+    else:
+        start = 0
+        span = int(width * percentage / 100)
+    bar = Text("─" * start, style="dim")
+    bar.append("━" * span, style=f"bold not dim {color}")
+    bar.append("─" * (width - start - span))
+    if percentage is not None:
+        bar.append(f" {int(percentage):3}%", style=f"not dim {color}")
+    return bar
+
+
+def _row(left: Text, right: str, width: int) -> Text:
+    gap = width - left.cell_len - Text(right).cell_len
+    left.append(" " * gap if gap > 0 else "\n   ")
+    left.append(right, style="not bold")
+    return left
+
+
+class Preparation:
+    """Keep only the latest event per table, even for fast concurrent producers."""
+
+    def __init__(self, tables: Iterable[TableReference]) -> None:
+        self.cancel = Event()
+        self._lock = Lock()
+        self._events = {
+            t: ExtractionProgress(t, ExtractionStatus.PENDING) for t in tables
+        }
+        self._phase = "Connecting to Teradata"
+
+    def update(self, event: ExtractionProgress) -> None:
+        with self._lock:
+            self._events[event.table] = event
+
+    def phase(self, label: str) -> None:
+        self.check()
+        with self._lock:
+            self._phase = label
+
+    def check(self) -> None:
+        if self.cancel.is_set():
+            raise ExtractionCancelledError("Preparation cancelled")
+
+    def snapshot(self) -> tuple[str, tuple[ExtractionProgress, ...]]:
+        with self._lock:
+            return self._phase, tuple(self._events.values())
+
+
+class ExtractionApp(App[bool]):
+    TITLE = "Replay"
+    SUB_TITLE = "SQL Pipeline Debugger"
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel / Close", priority=True),
+        Binding("ctrl+c,q", "cancel", "Cancel", show=False, priority=True),
+    ]
+    CSS = """
+    Screen { align: center middle; }
+    #transfer { width: 100%; max-width: 94; height: auto; max-height: 100%; border: round $primary; }
+    #phase { padding: 1 2 0 2; text-style: bold; background: $panel; }
+    #tables { padding: 0 2 1 2; height: auto; max-height: 65vh; }
+    #transfer.compact { height: 1fr; }
+    #transfer.compact #tables { height: 1fr; max-height: 100%; padding: 0 1; }
+    #transfer.compact #phase, #transfer.compact #summary { padding: 0 1; }
+    .source { height: auto; margin-top: 1; }
+    #summary { padding: 0 2 1 2; height: auto; background: $panel; }
+    #failure { color: $error; padding: 0 2; height: auto; }
+    """
+
+    def __init__(self, state: Preparation, job: Callable[[], None]) -> None:
+        super().__init__()
+        self.state = state
+        self.job = job
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.preparation_task: Future[None] | None = None
+        self.failed = False
+        self.started = monotonic()
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with Vertical(id="transfer"):
+            yield Static("Preparing execution", id="phase")
+            yield Static("", id="summary")
+            with VerticalScroll(id="tables"):
+                for i, event in enumerate(self.state.snapshot()[1]):
+                    yield Static(
+                        event.table.qualified_name,
+                        markup=False,
+                        classes="source",
+                        id=f"source-{i}",
+                    )
+            yield Static("", id="failure", markup=False)
+        yield Footer()
+
+    def on_resize(self, event: Resize) -> None:
+        compact = (
+            event.size.height < 22
+            or event.size.width < 70
+            or len(self.state.snapshot()[1]) > 3
+        )
+        self.query_one("#transfer").set_class(compact, "compact")
+
+    def on_mount(self) -> None:
+        self.preparation_task = self.pool.submit(self.job)
+        self.set_interval(0.1, self.refresh_progress)
+
+    def on_unmount(self) -> None:
+        if self.preparation_task is not None and not self.preparation_task.done():
+            self.state.cancel.set()
+        self.pool.shutdown(wait=True)
+
+    def action_cancel(self) -> None:
+        if self.failed:
+            self.exit(False)
+        else:
+            self.state.cancel.set()
+
+    def refresh_progress(self) -> None:
+        if self.failed or self.preparation_task is None:
+            return
+        phase, events = self.state.snapshot()
+        elapsed = monotonic() - self.started
+        spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(elapsed * 10) % 10]
+        if self.state.cancel.is_set():
+            phase = "Cancelling · waiting for active operations"
+        heading = self.query_one("#phase", Static)
+        heading.update(
+            _row(
+                Text(f"{spinner}  {phase}"),
+                f"{int(elapsed) // 60:02}:{int(elapsed) % 60:02}",
+                heading.content_size.width,
+            )
+        )
+
+        complete = 0
+        for i, event in enumerate(events):
+            status = event.status
+            symbol, color = {
+                ExtractionStatus.COMPLETE: ("✓", "green"),
+                ExtractionStatus.PENDING: ("○", "dim"),
+                ExtractionStatus.FAILED: ("×", "red"),
+                ExtractionStatus.CANCELLED: ("–", "yellow"),
+            }.get(status, (spinner, "cyan"))
+            complete += int(status == ExtractionStatus.COMPLETE)
+            widget = self.query_one(f"#source-{i}", Static)
+            width = widget.content_size.width
+            label = Text(
+                f"{symbol}  {event.table.qualified_name}", style=f"bold {color}"
+            )
+            if status == ExtractionStatus.COMPLETE:
+                detail = f"{event.rows_fetched:,} rows  ·  {decimal(event.bytes_written)}  ·  {event.elapsed_seconds:.1f}s  100%"
+            elif status == ExtractionStatus.EXTRACTING:
+                detail = "Downloading"
+                if event.elapsed_seconds > 0 and event.rows_fetched:
+                    detail = (
+                        f"{event.rows_fetched / event.elapsed_seconds:,.0f} rows/s avg"
+                    )
+            else:
+                detail = status.value.capitalize()
+            line = _row(label, detail, width)
+            if status == ExtractionStatus.EXTRACTING:
+                line.append("\n   ")
+                line.append_text(
+                    _bar(
+                        width - (8 if event.percentage is not None else 3),
+                        event.percentage,
+                        elapsed,
+                        color,
+                    )
+                )
+                batches = "batch" if event.batches_fetched == 1 else "batches"
+                line.append(
+                    f"\n   {event.rows_fetched:,} rows · {event.batches_fetched:,} {batches} · {decimal(event.bytes_written)} · {event.elapsed_seconds:.1f}s",
+                    style="not bold",
+                )
+            widget.update(line)
+        summary = self.query_one("#summary", Static)
+        overall = _row(
+            Text(f"{complete}/{len(events)} tables complete"),
+            f"{sum(e.rows_fetched for e in events):,} rows  ·  {decimal(sum(e.bytes_written for e in events))}",
+            summary.content_size.width,
+        )
+        overall.append("\n")
+        overall.append_text(
+            _bar(
+                summary.content_size.width - 5,
+                100 * complete / max(1, len(events)),
+                elapsed,
+                "green" if complete == len(events) else "cyan",
+            )
+        )
+        summary.update(overall)
+        if not self.preparation_task.done():
+            return
+        error = self.preparation_task.exception()
+        if isinstance(error, ExtractionCancelledError) or (
+            not error and self.state.cancel.is_set()
+        ):
+            self.exit(False)
+        elif error:
+            self.failed = True
+            self.query_one("#transfer").add_class("compact")
+            self.query_one("#phase", Static).update(f"Failed while {phase.lower()}")
+            self.query_one("#failure", Static).update(
+                str(error)
+                if isinstance(error, ReplayError)
+                else "Preparation failed. Press Esc to close."
+            )
+        else:
+            self.exit(True)
+
+    def prepare(self) -> None:
+        success = self.run()
+        if self.preparation_task is not None:
+            self.preparation_task.result()
+        if not success:
+            raise ExtractionCancelledError("Preparation cancelled")
