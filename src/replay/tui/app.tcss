@@ -1,0 +1,124 @@
+Screen {
+    layout: vertical;
+    background: $surface;
+}
+
+Header {
+    dock: top;
+}
+
+Footer {
+    dock: bottom;
+}
+
+#workspace, #body, #main-layout {
+    height: 1fr;
+    layout: horizontal;
+}
+
+#sidebar {
+    width: 32;
+    min-width: 24;
+    height: 1fr;
+    border-right: solid $primary;
+    padding: 1;
+}
+
+#stage-list {
+    height: 1fr;
+    border: none;
+    background: $surface;
+}
+
+#main, #content, #main-content, #detail-panel {
+    width: 1fr;
+    height: 1fr;
+}
+
+#stage-title {
+    height: auto;
+    min-height: 3;
+    padding: 1 2;
+    text-style: bold;
+    color: $text;
+    background: $panel;
+}
+
+#inspector {
+    height: 1fr;
+}
+
+TabPane {
+    padding: 0 1;
+    height: 1fr;
+}
+
+#data-view, #schema-view, #sql-view, #metrics-view {
+    height: 1fr;
+    width: 1fr;
+}
+
+#data-table, #schema-table {
+    height: 1fr;
+    width: 1fr;
+}
+
+#pagination {
+    dock: bottom;
+    height: 3;
+    align: center middle;
+    margin-top: 1;
+}
+
+#previous-page, #next-page {
+    width: 12;
+    min-width: 12;
+}
+
+#page-label {
+    width: 1fr;
+    height: 3;
+    content-align: center middle;
+    color: $text-muted;
+}
+
+#sql-summary {
+    dock: top;
+    padding: 0 2;
+    background: $panel;
+    color: $success;
+    text-style: bold;
+}
+
+#sql-content, #metrics-content {
+    height: auto;
+    padding: 1 2;
+}
+
+#schema-summary {
+    height: auto;
+    padding: 1;
+    color: $text-muted;
+}
+
+#status-bar {
+    dock: bottom;
+    height: 1;
+    padding: 0 1;
+    background: $panel;
+    color: $text;
+}
+
+#metrics-menu {
+    dock: top;
+    height: 1;
+    background: $panel;
+}
+
+#metrics-menu Button {
+    min-width: 0;
+    width: 1fr;
+    height: 1;
+    border: none;
+    padding: 0;
+}
