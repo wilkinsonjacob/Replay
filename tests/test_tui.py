@@ -501,3 +501,337 @@ async def test_app_load_page(
                 page_size=2,
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_app_next_page_request(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+
+        view.request_next_page()
+
+        await pilot.pause()
+
+        page = view.current_page
+
+        assert page is not None
+        assert page.page == 2
+
+
+@pytest.mark.asyncio
+async def test_app_previous_page_request(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test() as pilot:
+        app.load_page(2)
+
+        view = app.query_one(DataView)
+
+        view.request_previous_page()
+
+        await pilot.pause()
+
+        page = view.current_page
+
+        assert page is not None
+        assert page.page == 1
+
+
+@pytest.mark.asyncio
+async def test_app_next_page_button(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.click("#next-page")
+        await pilot.pause()
+
+        page = app.query_one(DataView).current_page
+
+        assert page is not None
+        assert page.page == 2
+
+
+@pytest.mark.asyncio
+async def test_app_previous_page_button(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        app.load_page(2)
+
+        await pilot.pause()
+        await pilot.click("#previous-page")
+        await pilot.pause()
+
+        page = app.query_one(DataView).current_page
+
+        assert page is not None
+        assert page.page == 1
+
+
+@pytest.mark.asyncio
+async def test_app_page_resets_on_stage_change(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test() as pilot:
+        app.load_page(3)
+        app.select_stage(2)
+
+        await pilot.pause()
+
+        page = app.query_one(DataView).current_page
+
+        assert page is not None
+        assert page.stage_id == 2
+        assert page.page == 1
+
+
+@pytest.mark.asyncio
+async def test_app_pagination_preserves_stage(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test():
+        app.select_stage(2)
+        app.load_page(2)
+
+        assert app.selected_stage_id == 2
+
+        assert app.query_one(SQLView).sql == (tui_debugger.get_stage(2).stage.sql)
+
+        assert app.query_one(SchemaView).schema == (tui_debugger.schema(2))
+
+
+@pytest.mark.asyncio
+async def test_app_final_page(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test():
+        app.load_page(3)
+
+        view = app.query_one(DataView)
+        page = view.current_page
+
+        assert page is not None
+        assert page.has_next is False
+
+        assert view.query_one(
+            "#next-page",
+            Button,
+        ).disabled
+
+
+@pytest.mark.asyncio
+async def test_app_invalid_page(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test():
+        with pytest.raises(ValueError):
+            app.load_page(100)
+
+        page = app.query_one(DataView).current_page
+
+        assert page is not None
+        assert page.page == 1
+
+
+@pytest.mark.asyncio
+async def test_app_empty_stage(
+    tui_debugger: Debugger,
+) -> None:
+    tui_debugger.run("""
+        SELECT *
+        FROM flights
+        WHERE passengers > 1000
+    """)
+
+    app = ReplayApp(tui_debugger)
+
+    async with app.run_test():
+        app.select_stage(2)
+
+        view = app.query_one(DataView)
+        page = view.current_page
+
+        assert page is not None
+        assert page.rows == ()
+        assert page.total_rows == 0
+
+        assert view.query_one(DataTable).row_count == 0
+
+        assert view.query_one(
+            "#next-page",
+            Button,
+        ).disabled
+
+
+@pytest.mark.asyncio
+async def test_app_aggregate_result(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+
+    async with app.run_test():
+        app.select_stage(4)
+
+        page = app.query_one(DataView).current_page
+
+        assert page is not None
+
+        assert page.rows == (
+            ("ATL", 360, 2),
+            ("JFK", 200, 1),
+            ("LAX", 175, 1),
+        )
+
+
+@pytest.mark.asyncio
+async def test_app_reload_execution(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+
+    async with app.run_test() as pilot:
+        app.select_stage(4)
+
+        tui_debugger.run("SELECT * FROM flights")
+
+        app.load_execution()
+
+        await pilot.pause()
+
+        assert app.selected_stage_id == 1
+
+        assert app.query_one(StageNavigator).option_count == 1
+
+        assert app.query_one(DataView).current_page == (tui_debugger.page(1))
+
+
+@pytest.mark.asyncio
+async def test_app_tab_switch_preserves_stage(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+
+    async with app.run_test() as pilot:
+        app.select_stage(3)
+
+        inspector = app.query_one(
+            "#inspector",
+            TabbedContent,
+        )
+
+        for tab_id in (
+            "sql-tab",
+            "metrics-tab",
+            "schema-tab",
+            "data-tab",
+        ):
+            inspector.active = tab_id
+
+            await pilot.pause()
+
+            assert app.selected_stage_id == 3
+
+
+@pytest.mark.asyncio
+async def test_app_tab_switch_preserves_page(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(
+        tui_debugger,
+        page_size=2,
+    )
+
+    async with app.run_test() as pilot:
+        app.load_page(2)
+
+        inspector = app.query_one(
+            "#inspector",
+            TabbedContent,
+        )
+
+        inspector.active = "sql-tab"
+        await pilot.pause()
+
+        inspector.active = "data-tab"
+        await pilot.pause()
+
+        page = app.query_one(DataView).current_page
+
+        assert page is not None
+        assert page.page == 2
+
+
+@pytest.mark.asyncio
+async def test_app_does_not_close_debugger(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+
+    async with app.run_test():
+        assert tui_debugger.closed is False
+
+    assert tui_debugger.closed is False
+
+    assert tui_debugger.preview(1)
+
+
+@pytest.mark.asyncio
+async def test_app_does_not_modify_execution(
+    tui_debugger: Debugger,
+) -> None:
+    original = tui_debugger.result
+
+    app = ReplayApp(tui_debugger)
+
+    async with app.run_test() as pilot:
+        app.select_stage(2)
+        app.select_stage(3)
+        app.select_stage(4)
+
+        await pilot.pause()
+
+        assert tui_debugger.result is original
+
+    assert tui_debugger.result is original
