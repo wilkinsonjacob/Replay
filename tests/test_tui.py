@@ -835,3 +835,496 @@ async def test_app_does_not_modify_execution(
         assert tui_debugger.result is original
 
     assert tui_debugger.result is original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "tab_id"),
+    [
+        ("1", "data-tab"),
+        ("2", "sql-tab"),
+        ("3", "metrics-tab"),
+        ("4", "schema-tab"),
+    ],
+)
+async def test_app_tab_shortcuts(
+    key: str,
+    tab_id: str,
+) -> None:
+    app = ReplayApp()
+
+    async with app.run_test() as pilot:
+        await pilot.press(key)
+        await pilot.pause()
+
+        inspector = app.query_one(TabbedContent)
+        assert inspector.active == tab_id
+
+
+@pytest.mark.asyncio
+async def test_app_focus_stages_shortcut() -> None:
+    app = ReplayApp()
+
+    async with app.run_test() as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+
+        navigator = app.query_one(StageNavigator)
+        assert navigator.has_focus
+
+
+@pytest.mark.asyncio
+async def test_app_next_page_shortcut(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+
+    async with app.run_test() as pilot:
+        await pilot.press("n")
+        await pilot.pause()
+
+        view = app.query_one(DataView)
+
+        assert view.current_page is not None
+        assert view.current_page.page == 2
+
+
+@pytest.mark.asyncio
+async def test_app_previous_page_shortcut(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+
+    async with app.run_test() as pilot:
+        app.load_page(2)
+        await pilot.pause()
+
+        await pilot.press("p")
+        await pilot.pause()
+
+        view = app.query_one(DataView)
+
+        assert view.current_page is not None
+        assert view.current_page.page == 1
+
+
+@pytest.mark.asyncio
+async def test_app_previous_page_shortcut_at_boundary(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+
+    async with app.run_test() as pilot:
+        await pilot.press("p")
+        await pilot.pause()
+
+        view = app.query_one(DataView)
+
+        assert view.current_page is not None
+        assert view.current_page.page == 1
+
+
+@pytest.mark.asyncio
+async def test_app_next_page_shortcut_at_boundary(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+
+        assert view.current_page is not None
+
+        last_page = view.current_page.total_pages
+
+        app.load_page(last_page)
+        await pilot.pause()
+
+        await pilot.press("n")
+        await pilot.pause()
+
+        assert view.current_page is not None
+        assert view.current_page.page == last_page
+
+
+@pytest.mark.asyncio
+async def test_app_pagination_shortcuts_without_execution() -> None:
+    app = ReplayApp()
+
+    async with app.run_test() as pilot:
+        await pilot.press("n", "p")
+        await pilot.pause()
+
+        assert app.query_one(DataView).current_page is None
+
+
+@pytest.mark.asyncio
+async def test_app_notify_error() -> None:
+    app = ReplayApp()
+    async with app.run_test():
+        with patch.object(app, "notify") as notify:
+            app._notify_error(
+                "Test error",
+                ValueError("Invalid value"),
+            )
+            notify.assert_called_once_with(
+                "Invalid value",
+                title="Test error",
+                severity="error",
+                timeout=5,
+            )
+
+
+@pytest.mark.asyncio
+async def test_app_pagination_error_notification(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test() as pilot:
+        with patch.object(app, "notify") as notify:
+            view = app.query_one(DataView)
+            view.post_message(DataView.PageRequested(100))
+            await pilot.pause()
+            notify.assert_called_once()
+            assert notify.call_args.kwargs["title"] == ("Pagination failed")
+            assert notify.call_args.kwargs["severity"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_app_pagination_error_preserves_page(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+        assert view.current_page is not None
+        original_page = view.current_page
+        view.post_message(DataView.PageRequested(100))
+        await pilot.pause()
+        assert view.current_page == original_page
+
+
+@pytest.mark.asyncio
+async def test_app_stage_selection_error_notification(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        with (
+            patch.object(app, "notify") as notify,
+            patch.object(
+                tui_debugger,
+                "page",
+                side_effect=InspectionError("Inspection failed"),
+            ),
+        ):
+            await pilot.press("down")
+            await pilot.pause()
+            notify.assert_called_once()
+            assert notify.call_args.kwargs["title"] == ("Stage selection failed")
+
+
+@pytest.mark.asyncio
+async def test_app_stage_error_preserves_selection(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        original_stage = app.selected_stage_id
+        with patch.object(
+            tui_debugger,
+            "page",
+            side_effect=InspectionError("Inspection failed"),
+        ):
+            await pilot.press("down")
+            await pilot.pause()
+        assert app.selected_stage_id == original_stage
+        navigator = app.query_one(StageNavigator)
+        assert navigator.selected_stage_id == original_stage
+
+
+@pytest.mark.asyncio
+async def test_app_recovers_after_pagination_error(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+        view.post_message(DataView.PageRequested(100))
+        await pilot.pause()
+        view.request_next_page()
+        await pilot.pause()
+        assert view.current_page is not None
+        assert view.current_page.page == 2
+
+
+@pytest.mark.asyncio
+async def test_app_recovers_after_stage_error(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        with patch.object(
+            tui_debugger,
+            "page",
+            side_effect=InspectionError("Inspection failed"),
+        ):
+            await pilot.press("down")
+            await pilot.pause()
+        assert app.selected_stage_id == 1
+        await pilot.press("down")
+        await pilot.pause()
+        assert app.selected_stage_id == 2
+
+
+@pytest.mark.asyncio
+async def test_app_help_shortcut() -> None:
+    app = ReplayApp()
+    async with app.run_test() as pilot:
+        await pilot.press("?")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["escape", "?"])
+async def test_app_close_help(key: str) -> None:
+    app = ReplayApp()
+    async with app.run_test() as pilot:
+        await pilot.press("?")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen)
+        await pilot.press(key)
+        await pilot.pause()
+        assert not isinstance(app.screen, HelpScreen)
+
+
+@pytest.mark.asyncio
+async def test_app_help_preserves_selection(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        app.select_stage(2)
+        await pilot.press("?")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.selected_stage_id == 2
+
+
+@pytest.mark.asyncio
+async def test_app_help_preserves_page(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test() as pilot:
+        app.load_page(2)
+        await pilot.press("?")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        view = app.query_one(DataView)
+        assert view.current_page is not None
+        assert view.current_page.page == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tab_key", ["2", "3", "4"])
+@pytest.mark.parametrize("page_key", ["p", "n"])
+async def test_app_pagination_ignored_outside_data_tab(
+    tui_debugger: Debugger,
+    tab_key: str,
+    page_key: str,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test() as pilot:
+        app.load_page(2)
+        await pilot.press(tab_key)
+        await pilot.pause()
+        await pilot.press(page_key)
+        await pilot.pause()
+        view = app.query_one(DataView)
+        assert view.current_page is not None
+        assert view.current_page.page == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("equivalent", "expected"),
+    [
+        (True, "Verified"),
+        (False, "Verification failed"),
+        (None, "Not verified"),
+    ],
+)
+async def test_app_verification_status(
+    tui_debugger: Debugger,
+    equivalent: bool | None,
+    expected: str,
+) -> None:
+    result = tui_debugger.result
+    assert result is not None
+    modified_result = replace(
+        result,
+        equivalent=equivalent,
+    )
+    with patch.object(
+        type(tui_debugger),
+        "result",
+        new_callable=PropertyMock,
+        return_value=modified_result,
+    ):
+        app = ReplayApp(tui_debugger)
+        async with app.run_test():
+            status = app.query_one("#status-bar", Static)
+            content = status.content
+            assert isinstance(content, Text)
+            assert expected in content.plain
+
+
+@pytest.mark.asyncio
+async def test_app_stage_title_contains_metrics(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        app.select_stage(1)
+        title = app.query_one("#stage-title", Static)
+        content = title.content
+        assert isinstance(content, Text)
+        assert "01" in content.plain
+        assert "6 rows" in content.plain
+        assert "3 columns" in content.plain
+
+
+@pytest.mark.asyncio
+async def test_preparation_cancel() -> None:
+    a, b = TableReference("a"), TableReference("b")
+    state = Preparation([a, b])
+    stopped = Event()
+
+    def work() -> None:
+        state.phase("Extracting source tables")
+        state.update(ExtractionProgress(b, ExtractionStatus.COMPLETE, rows_fetched=12))
+        state.update(
+            ExtractionProgress(
+                a,
+                ExtractionStatus.EXTRACTING,
+                rows_fetched=1234,
+                batches_fetched=3,
+                bytes_written=555,
+            )
+        )
+        state.cancel.wait(5)
+        stopped.set()
+        state.check()
+
+    app = ExtractionApp(state, work)
+    async with app.run_test() as pilot:
+        await pilot.pause(0.25)
+        assert "1,234 rows" in str(app.query_one("#source-0", Static).content)
+        assert "1/2 tables complete" in str(app.query_one("#summary", Static).content)
+        assert "50%" in str(app.query_one("#summary", Static).content)
+        assert "100%" in str(app.query_one("#source-1", Static).content)
+        active = str(app.query_one("#source-0", Static).content)
+        assert "━" in active and "%" not in active
+        state.update(
+            ExtractionProgress(
+                a, ExtractionStatus.EXTRACTING, rows_fetched=1500, total_rows=2000
+            )
+        )
+        await pilot.pause(0.2)
+        assert "75%" in str(app.query_one("#source-0", Static).content)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+    assert stopped.is_set() and app.return_value is False
+
+
+@pytest.mark.asyncio
+async def test_preparation_limit_error() -> None:
+    def work() -> None:
+        raise ExtractionLimitError("max_total_rows", 10, 11)
+
+    app = ExtractionApp(Preparation([TableReference("t")]), work)
+    async with app.run_test() as pilot:
+        await pilot.pause(0.25)
+        assert "11 > 10" in str(app.query_one("#failure", Static).content)
+        await pilot.press("escape")
+    assert app.return_value is False
+
+
+@pytest.mark.asyncio
+async def test_preparation_success() -> None:
+    app = ExtractionApp(Preparation([TableReference("t")]), lambda: None)
+    async with app.run_test() as pilot:
+        await pilot.pause(0.25)
+    assert app.return_value is True
+
+
+@pytest.mark.asyncio
+async def test_cte_groups_and_stage_selection(tui_debugger: Debugger) -> None:
+    tui_debugger.run("""
+        WITH busy AS (SELECT * FROM flights WHERE passengers > 150),
+        totals AS (SELECT origin, COUNT(*) AS n FROM busy GROUP BY origin)
+        SELECT origin FROM totals
+    """)
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        nav = app.query_one(StageNavigator)
+        assert nav.option_count == 9
+        assert nav.stage_title(2) == "Filter passengers > 150"
+        assert nav.stage_title(3) == "Read CTE busy"
+        assert nav.stage_title(4) == "Group by origin"
+        assert nav.stage_title(6) == "Select 1 column"
+        await pilot.press("left")
+        assert nav.option_count == 7
+        assert app.selected_stage_id == 1
+        await pilot.press("down", "down")
+        assert app.selected_stage_id == 3
+        await pilot.press("left", "enter", "down", "down")
+        assert app.selected_stage_id == 4
+        app.select_stage(2)
+        await pilot.pause()
+        assert nav.option_count == 9
+        assert nav.selected_stage_id == 2
+        assert app.selected_stage_id == 2
+
+
+@pytest.mark.asyncio
+async def test_metrics_reports(tui_debugger: Debugger) -> None:
+    tui_debugger.run("SELECT * FROM flights WHERE passengers > 100")
+    app = ReplayApp(tui_debugger)
+    async with app.run_test(size=(110, 32)) as pilot:
+        app.select_stage(2)
+        await pilot.press("3")
+        for mode, expected in [
+            ("details", "Remaining"),
+            ("columns", "Median"),
+            ("pipeline", "Scan flights"),
+            ("overview", "Expansion"),
+        ]:
+            await pilot.click("#metrics-" + mode)
+            await pilot.pause()
+            assert expected in str(app.query_one("#metrics-content", Static).content)
+
+
+@pytest.mark.asyncio
+async def test_script_navigation(tui_debugger: Debugger) -> None:
+    result = tui_debugger.run("""
+        CREATE TEMP TABLE ranked AS
+        SELECT origin, ROW_NUMBER() OVER (ORDER BY flight_id) AS rn FROM flights QUALIFY rn <= 2;
+        SELECT origin FROM ranked UNION ALL SELECT origin FROM ranked ORDER BY origin
+    """)
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        nav = app.query_one(StageNavigator)
+        assert nav.stage_title(2) == "Window ROW_NUMBER"
+        assert nav.stage_title(3) == "QUALIFY rn <= 2"
+        await pilot.press("left", "down", "down")
+        assert nav.selected_stage_id == 4
+        for item in result.stages:
+            app.select_stage(item.stage.id)
+            await pilot.pause()
+            assert nav.selected_stage_id == item.stage.id
+        assert nav.stage_title(len(result.stages)).startswith("Order by origin")
