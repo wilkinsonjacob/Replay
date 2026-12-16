@@ -1,0 +1,92 @@
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical
+from textual.message import Message
+from textual.widgets import Button, DataTable, Static
+
+from replay.models import DataPage
+
+
+class DataView(Vertical):
+    """Paginated view of a materialized SQL stage."""
+
+    class PageRequested(Message):
+        def __init__(self, page: int) -> None:
+            super().__init__()
+            self.page = page
+
+    def __init__(self, *, id: str | None = None) -> None:
+        super().__init__(id=id)
+        self._page: DataPage | None = None
+
+    @property
+    def current_page(self) -> DataPage | None:
+        return self._page
+
+    def compose(self) -> ComposeResult:
+        yield DataTable(id="data-table", zebra_stripes=True, cursor_type="row")
+        with Horizontal(id="pagination"):
+            yield Button("Previous", id="previous-page", disabled=True)
+            yield Static("No data", id="page-label")
+            yield Button("Next", id="next-page", disabled=True)
+
+    def load(self, page: DataPage) -> None:
+        self._page = page
+        table = self.query_one("#data-table", DataTable)
+        table.clear(columns=True)
+        table.add_columns(*page.columns)
+        for row in page.rows:
+            table.add_row(*(self._format_value(value) for value in row))
+        self._update_pagination()
+
+    def clear(self) -> None:
+        self._page = None
+        self.query_one("#data-table", DataTable).clear(columns=True)
+        self._update_pagination()
+
+    @staticmethod
+    def _format_value(value: object) -> Text:
+        if value is None:
+            return Text("NULL", style="italic yellow")
+        return Text(str(value))
+
+    def _update_pagination(self) -> None:
+        label = self.query_one("#page-label", Static)
+        previous = self.query_one("#previous-page", Button)
+        next_button = self.query_one("#next-page", Button)
+        page = self._page
+        if page is None:
+            label.update("No data")
+            previous.disabled = True
+            next_button.disabled = True
+            return
+        if page.total_rows == 0:
+            label.update("0 rows")
+        else:
+            start = page.offset + 1
+            end = page.offset + len(page.rows)
+            label.update(
+                f"Page {page.page:,} / {page.total_pages:,} · "
+                f"{start:,}–{end:,} of {page.total_rows:,} rows"
+            )
+        previous.disabled = not page.has_previous
+        next_button.disabled = not page.has_next
+
+    def request_previous_page(self) -> None:
+        page = self._page
+        if page is not None and page.has_previous:
+            self.post_message(self.PageRequested(page.page - 1))
+
+    def request_next_page(self) -> None:
+        page = self._page
+        if page is not None and page.has_next:
+            self.post_message(self.PageRequested(page.page + 1))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        match event.button.id:
+            case "previous-page":
+                event.stop()
+                self.request_previous_page()
+            case "next-page":
+                event.stop()
+                self.request_next_page()
