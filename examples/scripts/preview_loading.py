@@ -83,12 +83,23 @@ def generate_complex_data(directory: Path, state: Preparation) -> None:
             )
 
 
-def main(*, example: str = "query") -> None:
+def main(
+    *,
+    example: str = "query",
+    memory_limit: str | None = None,
+    threads: int | None = None,
+    spill_dir: Path | None = None,
+) -> None:
     sql = (EXAMPLES / f"{example}.sql").read_text(encoding="utf-8")
     tables = discover_sources(sql)
     state = Preparation(tables)
     state.phase("Offline demo · Opening example data")
-    with TemporaryDirectory(prefix="replay-demo-") as temp, Debugger() as debugger:
+    with (
+        TemporaryDirectory(prefix="replay-demo-") as temp,
+        Debugger(
+            memory_limit=memory_limit, threads=threads, spill_dir=spill_dir
+        ) as debugger,
+    ):
         directory = Path(temp) / "extract"
         directory.mkdir()
 
@@ -124,4 +135,20 @@ if __name__ == "__main__":
         choices=("query", "cte", "advanced", "recursive", "complex"),
         default="query",
     )
-    main(example=parser.parse_args().example)
+    parser.add_argument(
+        "--memory-limit", help="Debugger buffer memory limit, e.g. 512MB."
+    )
+    parser.add_argument("--threads", type=int, help="Maximum debugger worker threads.")
+    parser.add_argument(
+        "--spill-dir", type=Path, help="Parent directory for debugger spill files."
+    )
+    args = parser.parse_args()
+    try:
+        main(
+            example=args.example,
+            memory_limit=args.memory_limit,
+            threads=args.threads,
+            spill_dir=args.spill_dir,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
