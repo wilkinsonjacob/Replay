@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
@@ -29,6 +29,7 @@ class Stage:
     output_table: str
     cte_name: str | None = None
     scope: str | None = None
+    execution_sql: str | None = field(default=None, repr=False)
 
     @property
     def starts_branch(self) -> bool:

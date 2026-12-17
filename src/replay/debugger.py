@@ -301,7 +301,7 @@ class Debugger:
 
             self._engine.materialize(
                 stage.output_table,
-                stage.sql,
+                stage.execution_sql or stage.sql,
             )
 
             execution_time_ms = (perf_counter() - start) * 1000

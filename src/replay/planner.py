@@ -242,6 +242,7 @@ class Planner:
         items = self._script(self.translate(sql, dialect=dialect))
         stages: list[Stage] = []
         references: dict[int, str] = {}
+        volatile_outputs: dict[str, str] = {}
         for index, (item, query) in enumerate(
             zip(items, expanded(items), strict=True), 1
         ):
@@ -251,8 +252,14 @@ class Planner:
                 else (f"Statement {index}" if len(items) > 1 else None)
             )
             inherited = len(query.ctes) - len(item.query.ctes)
+            # Only definitions synthesized for earlier statements can be reused.
+            # SQLGlot carries their metadata into nested stage queries.
+            for definition in query.ctes[:inherited]:
+                definition.meta["replay_output"] = volatile_outputs[definition.alias]
             self._plan_query(query, stages, scope, inherited)
             references[len(stages)] = query.sql(dialect="duckdb")
+            if item.target:
+                volatile_outputs[item.target] = stages[-1].output_table
         return tuple(stages), references
 
     def _plan_query(
@@ -307,6 +314,15 @@ class Planner:
         cte: str | None,
     ) -> None:
         number = len(stages) + 1
+        execution_sql = None
+        clause = query.args.get("with_")
+        if clause and any(c.meta.get("replay_output") for c in clause.expressions):
+            local = query.copy()
+            for definition in local.args["with_"].expressions:
+                if output := definition.meta.get("replay_output"):
+                    definition.set("this", exp.select("*").from_(f"temp.main.{output}"))
+                    definition.set("materialized", False)
+            execution_sql = local.sql(dialect="duckdb")
         stages.append(
             Stage(
                 number,
@@ -316,6 +332,7 @@ class Planner:
                 f"stage_{number:02d}",
                 cte,
                 scope,
+                execution_sql,
             )
         )
 

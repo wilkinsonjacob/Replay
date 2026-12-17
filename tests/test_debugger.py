@@ -2964,6 +2964,9 @@ def test_volatile_script_is_local(csv_file: Path) -> None:
         assert result.equivalent
         assert result.original_sql == sql
         assert d.preview(len(result.stages)) == ((380,),)
+        final = result.stages[-1].stage
+        assert "temp.main.stage_" in (final.execution_sql or "")
+        assert "temp.main.stage_" not in final.sql
         assert d.preview(len(result.stages) - 1) == ((1001, 180), (1002, 200))
         with pytest.raises(UnregisteredDatasetError):
             d.run("SELECT * FROM vt")
