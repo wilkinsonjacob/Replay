@@ -42,6 +42,7 @@ class Debugger:
     _RESERVED_NAMES = frozenset(
         {
             "expected_result",
+            "_replay_page_order",
         }
     )
 
@@ -196,6 +197,14 @@ class Debugger:
         result = self.get_stage(stage_id)
 
         try:
+            if (
+                limit > 0
+                and 0 <= offset < result.row_count
+                and (offset >= 10_000 or self._indexed_stage == stage_id)
+                and result.stage.operation != Operation.ORDER
+                and all(c.lower() != "rowid" for c in result.columns)
+            ):
+                return self._indexed_preview(result, limit, offset)
             return tuple(
                 self._engine.preview(
                     result.stage.output_table,
@@ -207,6 +216,31 @@ class Debugger:
 
         except duckdb.Error as exc:
             raise InspectionError(f"Failed to preview stage {stage_id}: {exc}") from exc
+
+    def _indexed_preview(
+        self, result: StageResult, limit: int, offset: int
+    ) -> tuple[tuple[Any, ...], ...]:
+        """Keep one sorted row-id list for deep paging over immutable stages."""
+        table = result.stage.output_table
+        if self._indexed_stage != result.stage.id:
+            if self._indexed_stage is not None:
+                self._engine.drop("_replay_page_order")
+                self._indexed_stage = None
+            keys = ", ".join(
+                '"' + c.replace('"', '""') + '" ASC NULLS LAST' for c in result.columns
+            )
+            self._engine.execute(
+                f'CREATE TEMP TABLE _replay_page_order AS SELECT rowid AS pos FROM "{table}" ORDER BY {keys}'
+            )
+            self._indexed_stage = result.stage.id
+        return tuple(
+            self._engine.execute(
+                f"""SELECT s.* FROM "{table}" s
+                JOIN _replay_page_order p ON s.rowid = p.pos
+                WHERE p.rowid >= ? AND p.rowid < ? ORDER BY p.rowid""",
+                [offset, offset + limit],
+            ).fetchall()
+        )
 
     def page(
         self,
@@ -270,6 +304,7 @@ class Debugger:
             raise ExecutionError(f"Pipeline execution failed: {exc}") from exc
 
         self._result = result
+        self._indexed_stage = None
         self._metrics.clear()
 
         return result
@@ -367,6 +402,8 @@ class Debugger:
         if self._result is None:
             return
 
+        if self._indexed_stage is not None:
+            self._engine.drop("_replay_page_order")
         for result in self._result.stages:
             self._engine.drop(
                 result.stage.output_table,

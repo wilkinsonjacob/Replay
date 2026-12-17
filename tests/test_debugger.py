@@ -2974,3 +2974,25 @@ def test_volatile_script_is_local(csv_file: Path) -> None:
             d.run("SELECT * FROM ops.flights; SELECT missing FROM ops.flights")
         assert d.result is result
         assert d.preview(len(result.stages)) == ((380,),)
+
+
+def test_deep_preview_survives_rollback_and_resets_on_rerun(tmp_path: Path) -> None:
+    path = tmp_path / "events.parquet"
+    with duckdb.connect() as conn:
+        conn.execute(
+            """COPY (SELECT i AS id, nullif(i % 5, 0) AS k
+                FROM range(12000) t(i) ORDER BY id DESC) TO ? (FORMAT PARQUET)""",
+            [str(path)],
+        )
+    with Debugger() as d:
+        d.register("events", path)
+        result = d.run("SELECT k, id FROM events")
+        stage = result.stages[-1].stage.id
+        expected = d.preview(stage, limit=12000)
+        assert d.preview(stage, offset=10000) == expected[10000:10100]
+        assert d.preview(stage, offset=11990) == expected[-10:]
+        with pytest.raises(StageExecutionError):
+            d.run("SELECT missing FROM events")
+        assert d.preview(stage, offset=10000) == expected[10000:10100]
+        d.run("SELECT id, k FROM events")
+        assert d.preview(stage, offset=10000, limit=1) == ((10000, None),)

@@ -40,6 +40,16 @@ uv run examples/scripts/preview_loading.py --example advanced
 
 The other examples are `query`, `cte` and `recursive`. To skip the loading screen, use `uv run replay debug examples/network/advanced.sql --data examples/network/data`.
 
+## Working with large datasets
+
+```sh
+uv run replay debug examples/query.sql --data examples/data --memory-limit 512MB --threads 4 --spill-dir .tmp
+```
+
+All three options are optional. The memory limit applies to DuckDB's buffer manager. Total process memory can be higher. Choose a spill directory on a drive with room for intermediate results. Replay removes its session subdirectory on close.
+
+Replay reuses completed volatile tables across statements. Verification still runs the expanded SQL independently. For unordered stages, browsing past the first 10,000 rows builds a sorted list of row positions. The first deep page pays the sorting cost. Later pages reuse the list, which takes about 8 MB per million rows before overhead. Replay keeps one such list at a time.
+
 ## How it works
 
 Replay uses SQLGlot to plan supported SQL and DuckDB to materialize each stage locally. It checks each statement against its complete query by default. Stage timings include earlier operations in the same query. Recursive queries have a 60-second guard per materialization.
