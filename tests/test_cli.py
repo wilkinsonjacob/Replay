@@ -54,6 +54,24 @@ def test_cli_debug_help() -> None:
     assert "--data" in help_text
     assert "--page-size" in help_text
     assert "--lazy" in help_text
+    assert "--max-concurrent-tables" in help_text
+    for description in (
+        "replay.toml",
+        "Teradata server hostname",
+        "AWS Secrets Manager",
+        "Default Teradata database",
+        "YYYY-MM-DD",
+        "First day to include",
+        "Last day to include",
+        "Stop if any table",
+        "Stop if all tables combined",
+        "combined extract files",
+        "Rows to fetch",
+        "Maximum tables to extract",
+        "Time limit in seconds",
+        "Show sources or",
+    ):
+        assert description in help_text
 
 
 def test_cli_lazy(cli_inputs: tuple[Path, Path]) -> None:

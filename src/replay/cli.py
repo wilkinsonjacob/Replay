@@ -103,64 +103,192 @@ def debug(
             dir_okay=True,
             readable=True,
             resolve_path=True,
-            help="Directory containing CSV and Parquet datasets.",
+            rich_help_panel="Input and snapshots",
+            help="Read local CSV and Parquet files. File names without extensions become table names.",
         ),
     ] = None,
-    source: Annotated[str, typer.Option(help="local or teradata")] = "local",
-    config: Path | None = None,
-    host: str | None = None,
-    secret_name: str | None = None,
-    database: str | None = None,
-    date: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
+    source: Annotated[
+        str,
+        typer.Option(
+            metavar="local|teradata",
+            rich_help_panel="Input and snapshots",
+            help="Choose local files or extract tables from Teradata.",
+        ),
+    ] = "local",
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            rich_help_panel="Teradata connection",
+            help="Read Teradata settings from a TOML file. Replay looks for replay.toml in the current directory by default.",
+        ),
+    ] = None,
+    host: Annotated[
+        str | None,
+        typer.Option(
+            rich_help_panel="Teradata connection", help="Teradata server hostname."
+        ),
+    ] = None,
+    secret_name: Annotated[
+        str | None,
+        typer.Option(
+            rich_help_panel="Teradata connection",
+            help="AWS Secrets Manager secret name for Teradata credentials.",
+        ),
+    ] = None,
+    database: Annotated[
+        str | None,
+        typer.Option(
+            rich_help_panel="Teradata connection",
+            help="Default Teradata database for unqualified table names.",
+        ),
+    ] = None,
+    date: Annotated[
+        str | None,
+        typer.Option(
+            rich_help_panel="Teradata filters", help="Extract one day (YYYY-MM-DD)."
+        ),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option(
+            rich_help_panel="Teradata filters",
+            help="First day to include (YYYY-MM-DD). Pair with --until.",
+        ),
+    ] = None,
+    until: Annotated[
+        str | None,
+        typer.Option(
+            rich_help_panel="Teradata filters",
+            help="Last day to include (YYYY-MM-DD). Pair with --since.",
+        ),
+    ] = None,
     lookback: Annotated[
-        str | None, typer.Option(help="Calendar days including today, e.g. 7d")
+        str | None,
+        typer.Option(
+            rich_help_panel="Teradata filters",
+            help="Include today and prior days. For example, 7d covers seven calendar days.",
+        ),
     ] = None,
     date_column: Annotated[
-        list[str] | None, typer.Option(help="TABLE=COLUMN (repeatable)")
+        list[str] | None,
+        typer.Option(
+            rich_help_panel="Teradata filters",
+            help="Apply the date window to TABLE=COLUMN. Repeat for each dated table.",
+        ),
     ] = None,
     predicate: Annotated[
-        list[str] | None, typer.Option(help="TABLE=CONDITION (repeatable)")
+        list[str] | None,
+        typer.Option(
+            rich_help_panel="Teradata filters",
+            help="Filter rows with TABLE=CONDITION. Quote the whole argument and repeat per table.",
+        ),
     ] = None,
     full_table: Annotated[
-        list[str] | None, typer.Option(help="Allow an unfiltered TABLE (repeatable)")
+        list[str] | None,
+        typer.Option(
+            rich_help_panel="Teradata filters",
+            help="Extract TABLE without filtering. Repeat for each unfiltered table.",
+        ),
     ] = None,
     table: Annotated[
         list[str] | None,
-        typer.Option(help="Explicit source TABLE (repeat for every query source)"),
+        typer.Option(
+            rich_help_panel="Teradata filters",
+            help="Check the SQL source list. If used, repeat for every source table.",
+        ),
     ] = None,
-    max_rows: int | None = None,
-    max_total_rows: int | None = None,
-    max_total_bytes: int | None = None,
-    batch_size: int | None = None,
-    max_concurrent_tables: int | None = None,
-    timeout_seconds: int | None = None,
-    dry_run: bool = False,
+    max_rows: Annotated[
+        int | None,
+        typer.Option(
+            rich_help_panel="Teradata extraction limits",
+            help="Stop if any table exceeds this row count.",
+        ),
+    ] = None,
+    max_total_rows: Annotated[
+        int | None,
+        typer.Option(
+            rich_help_panel="Teradata extraction limits",
+            help="Stop if all tables combined exceed this row count.",
+        ),
+    ] = None,
+    max_total_bytes: Annotated[
+        int | None,
+        typer.Option(
+            rich_help_panel="Teradata extraction limits",
+            help="Stop if combined extract files exceed this many bytes.",
+        ),
+    ] = None,
+    batch_size: Annotated[
+        int | None,
+        typer.Option(
+            rich_help_panel="Teradata extraction limits",
+            help="Rows to fetch per Teradata batch.",
+        ),
+    ] = None,
+    max_concurrent_tables: Annotated[
+        int | None,
+        typer.Option(
+            rich_help_panel="Teradata extraction limits",
+            help="Maximum tables to extract at once.",
+        ),
+    ] = None,
+    timeout_seconds: Annotated[
+        int | None,
+        typer.Option(
+            rich_help_panel="Teradata extraction limits",
+            help="Time limit in seconds for each table extraction.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            rich_help_panel="Debugger",
+            help="Show sources or extraction SQL and exit without connecting to Teradata or opening the debugger.",
+        ),
+    ] = False,
     save_to: Annotated[
         Path | None,
         typer.Option(
-            "--save-snapshot", help="Save extracted tables to a new directory."
+            "--save-snapshot",
+            rich_help_panel="Input and snapshots",
+            help="Save a Teradata extraction to a new snapshot directory.",
         ),
     ] = None,
     snapshot: Annotated[
-        Path | None, typer.Option(help="Replay saved Teradata tables offline.")
+        Path | None,
+        typer.Option(
+            rich_help_panel="Input and snapshots",
+            help="Open a saved Teradata snapshot offline. Omit --data and --source teradata.",
+        ),
     ] = None,
     memory_limit: Annotated[
-        str | None, typer.Option(help="DuckDB buffer memory limit, e.g. 512MB.")
+        str | None,
+        typer.Option(
+            rich_help_panel="DuckDB resources",
+            help="DuckDB buffer memory limit, e.g. 512MB.",
+        ),
     ] = None,
     threads: Annotated[
-        int | None, typer.Option(min=1, help="Maximum DuckDB worker threads.")
+        int | None,
+        typer.Option(
+            min=1,
+            rich_help_panel="DuckDB resources",
+            help="Maximum DuckDB worker threads.",
+        ),
     ] = None,
     spill_dir: Annotated[
         Path | None,
-        typer.Option(help="Parent directory for temporary DuckDB spill files."),
+        typer.Option(
+            rich_help_panel="DuckDB resources",
+            help="Parent directory for DuckDB spill files and temporary Parquet stages.",
+        ),
     ] = None,
     page_size: Annotated[
         int,
         typer.Option(
             "--page-size",
             min=1,
+            rich_help_panel="Debugger",
             help="Number of rows displayed per page.",
         ),
     ] = 100,
@@ -168,28 +296,43 @@ def debug(
         bool,
         typer.Option(
             "--parquet-stages",
+            rich_help_panel="Debugger",
             help="Store compatible stage outputs in temporary Parquet files.",
         ),
     ] = False,
     stage_cache: Annotated[
         int | None,
         typer.Option(
-            min=2, help="Limit cached intermediate stages. Enables lazy loading."
+            min=2,
+            rich_help_panel="Debugger",
+            help="Keep this many intermediate stages. Enables lazy loading. Statement outputs stay loaded.",
         ),
     ] = None,
     lazy: Annotated[
         bool,
-        typer.Option("--lazy", help="Load intermediate stages on first inspection."),
+        typer.Option(
+            "--lazy",
+            rich_help_panel="Debugger",
+            help="Load intermediate stages on first inspection.",
+        ),
     ] = False,
     verify: Annotated[
         bool,
         typer.Option(
             "--verify/--no-verify",
-            help="Verify the final result against the original SQL.",
+            rich_help_panel="Debugger",
+            help="Compare each statement output with its original query.",
         ),
     ] = True,
 ) -> None:
-    """Execute a SQL pipeline and launch the interactive debugger."""
+    """Run a SQL file and inspect its stages.
+
+    Choose --data DIR, --snapshot DIR, or --source teradata.
+
+    For Teradata, give each table a filter or use --full-table TABLE.
+    Choose one date window with --date, --lookback, or --since and --until.
+    Map it to tables with --date-column TABLE=COLUMN.
+    """
 
     options: dict[str, object] = dict(
         host=host,
