@@ -29,6 +29,13 @@ For a self-contained 50-stage investigation of airline recovery costs, run
 uv run examples/scripts/preview_loading.py --example complex
 ```
 
+Use `--csv` (the default) or `--parquet` with any preview. The complex example generates its source files in the selected format. Other examples read the existing network CSVs and write temporary extracts in the selected format. The preview includes simulated download delays, so total runtime includes more than file I/O.
+
+```sh
+uv run examples/scripts/preview_loading.py --example complex --lazy --parquet
+uv run examples/scripts/preview_loading.py --example complex --lazy --csv
+```
+
 This preview generates five temporary tables on each run. Inspect the hourly station readings at stage 1 (123 columns) and aircraft histories at stage 6 (116 columns). Stage 20 keeps the latest fare revision per cabin. Stages 30 and 31 join revenue and expenses. Stage 37 compares each flight bank with its prior week, rolling average and regional peers.
 
 For the other previews, generate the synthetic airline network once. The loading screen copies local data in batches before opening the debugger.

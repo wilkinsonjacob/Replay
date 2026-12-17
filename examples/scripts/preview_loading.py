@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 import duckdb
+import pyarrow.parquet as pq
 
 from replay.connectors import (
     ExtractionCancelledError,
@@ -64,9 +65,54 @@ def copy_table(
             )
 
 
-def generate_complex_data(directory: Path, state: Preparation) -> None:
+def copy_parquet(
+    table: TableReference, directory: Path, state: Preparation, source_dir: Path
+) -> None:
+    """Stream the generated Parquet or existing network CSV into a Parquet extract."""
+    started = monotonic()
+    target = directory / f"{table.name}.parquet"
+    source = source_dir / target.name
+    with duckdb.connect() as db:
+        data = (
+            db.read_parquet(str(source))
+            if source.is_file()
+            else db.read_csv(str(source.with_suffix(".csv")))
+        )
+        total = len(data)
+        reader = data.to_arrow_reader(max(1000, (total + 19) // 20))
+        rows = batches = 0
+
+        def report(status: ExtractionStatus) -> None:
+            state.update(
+                ExtractionProgress(
+                    table,
+                    status,
+                    rows_fetched=rows,
+                    batches_fetched=batches,
+                    bytes_written=target.stat().st_size,
+                    elapsed_seconds=monotonic() - started,
+                    total_rows=total,
+                )
+            )
+
+        with pq.ParquetWriter(str(target), reader.schema) as writer:
+            for batch in reader:
+                if state.cancel.wait(0.15):
+                    state.check()
+                writer.write_batch(batch)
+                rows += batch.num_rows
+                batches += 1
+                if rows < total:
+                    report(ExtractionStatus.EXTRACTING)
+        report(ExtractionStatus.COMPLETE)
+
+
+def generate_complex_data(
+    directory: Path, state: Preparation, *, parquet: bool = False
+) -> None:
     """Build wide station and aircraft histories and three related fact tables."""
     directory.mkdir(exist_ok=True)
+    suffix, options = ("parquet", "PARQUET") if parquet else ("csv", "CSV, HEADER")
     with duckdb.connect() as db:
         db.execute((EXAMPLES / "complex_data.sql").read_text(encoding="utf-8"))
         for name in (
@@ -78,14 +124,15 @@ def generate_complex_data(directory: Path, state: Preparation) -> None:
         ):
             state.check()
             db.execute(
-                f"COPY {name} TO ? (FORMAT CSV, HEADER)",
-                [str(directory / f"{name}.csv")],
+                f"COPY {name} TO ? (FORMAT {options})",
+                [str(directory / f"{name}.{suffix}")],
             )
 
 
 def main(
     *,
     example: str = "query",
+    parquet: bool = False,
     lazy: bool = False,
     memory_limit: str | None = None,
     threads: int | None = None,
@@ -109,11 +156,13 @@ def main(
             if example == "complex":
                 state.phase("Offline demo · Generating five airline datasets")
                 source_dir = Path(temp) / "sources"
-                generate_complex_data(source_dir, state)
-            state.phase("Offline demo · Extracting source tables")
+                generate_complex_data(source_dir, state, parquet=parquet)
+            label = "Parquet" if parquet else "CSV"
+            state.phase(f"Offline demo · Extracting source tables as {label}")
+            extract = copy_parquet if parquet else copy_table
             for table in tables:
                 state.check()
-                copy_table(table, directory, state, source_dir)
+                extract(table, directory, state, source_dir)
             state.phase("Registering local datasets")
             debugger.register_directory(directory)
             state.cancel.wait(0.5)
@@ -148,10 +197,20 @@ if __name__ == "__main__":
         action="store_true",
         help="Load intermediate stages on first inspection.",
     )
+    formats = parser.add_mutually_exclusive_group()
+    formats.add_argument(
+        "--csv",
+        dest="parquet",
+        action="store_false",
+        help="Use CSV extracts (default).",
+    )
+    formats.add_argument("--parquet", action="store_true", help="Use Parquet extracts.")
+    parser.set_defaults(parquet=False)
     args = parser.parse_args()
     try:
         main(
             example=args.example,
+            parquet=args.parquet,
             lazy=args.lazy,
             memory_limit=args.memory_limit,
             threads=args.threads,
