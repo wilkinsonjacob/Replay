@@ -146,6 +146,16 @@ def debug(
     snapshot: Annotated[
         Path | None, typer.Option(help="Replay saved Teradata tables offline.")
     ] = None,
+    memory_limit: Annotated[
+        str | None, typer.Option(help="DuckDB buffer memory limit, e.g. 512MB.")
+    ] = None,
+    threads: Annotated[
+        int | None, typer.Option(min=1, help="Maximum DuckDB worker threads.")
+    ] = None,
+    spill_dir: Annotated[
+        Path | None,
+        typer.Option(help="Parent directory for temporary DuckDB spill files."),
+    ] = None,
     page_size: Annotated[
         int,
         typer.Option(
@@ -306,7 +316,9 @@ def debug(
         if not sql.strip():
             raise ValueError("SQL file is empty")
 
-        with Debugger() as debugger:
+        with Debugger(
+            memory_limit=memory_limit, threads=threads, spill_dir=spill_dir
+        ) as debugger:
             if snapshot is not None:
                 planner = Planner()
                 translated = planner.translate(sql)

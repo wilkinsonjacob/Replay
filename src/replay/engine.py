@@ -2,6 +2,7 @@ import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Timer
 from types import TracebackType
 from typing import Any, Self
@@ -10,12 +11,44 @@ import duckdb
 
 
 class Engine:
-    def __init__(self) -> None:
-        # each instance gets its own temp db
-        self._connection = duckdb.connect(":memory:")
+    def __init__(
+        self,
+        *,
+        memory_limit: str | None = None,
+        threads: int | None = None,
+        spill_dir: Path | None = None,
+    ) -> None:
+        config: dict[str, str | bool | int | float | list[str]] = {}
+        if threads is not None:
+            if threads < 1:
+                raise ValueError("Threads must be positive")
+            config["threads"] = str(threads)
+        if memory_limit is not None:
+            match = re.fullmatch(
+                r"(\d+(?:\.\d+)?)\s*(?:[KMGT]i?)?B", memory_limit, re.I
+            )
+            if not match or float(match[1]) <= 0:
+                raise ValueError("Use a positive memory limit such as 512MB")
+            config["memory_limit"] = memory_limit
+        self._spill: TemporaryDirectory[str] | None = None
+        if spill_dir is not None:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+        if spill_dir is not None or memory_limit is not None:
+            self._spill = TemporaryDirectory(prefix="replay-spill-", dir=spill_dir)
+            config["temp_directory"] = self._spill.name
+        try:
+            self._connection = duckdb.connect(":memory:", config=config)
+        except duckdb.Error as exc:
+            if self._spill:
+                self._spill.cleanup()
+            raise ValueError(f"Cannot initialize DuckDB: {exc}") from exc
 
     def close(self) -> None:
-        self._connection.close()
+        try:
+            self._connection.close()
+        finally:
+            if self._spill:
+                self._spill.cleanup()
 
     def __enter__(self) -> Self:
         return self

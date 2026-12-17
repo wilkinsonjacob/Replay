@@ -6,6 +6,20 @@ import pytest
 from replay.engine import Engine
 
 
+def test_resource_limits_and_spill_cleanup(tmp_path: Path) -> None:
+    with Engine(memory_limit="256MiB", threads=2, spill_dir=tmp_path) as engine:
+        settings = engine.execute(
+            "SELECT current_setting('threads'), current_setting('memory_limit'), "
+            "current_setting('temp_directory')"
+        ).fetchone()
+        assert settings is not None
+        assert settings[:2] == (2, "256.0 MiB")
+        spill = Path(settings[2])
+        assert spill.parent == tmp_path
+        assert spill.is_dir()
+    assert not spill.exists()
+
+
 @pytest.fixture
 def csv_file(tmp_path: Path) -> Path:
     path = tmp_path / "flights.csv"

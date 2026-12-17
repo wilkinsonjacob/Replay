@@ -47,8 +47,17 @@ class Debugger:
 
     _RESERVED_PATTERN = re.compile(r"stage_\d+")
 
-    def __init__(self) -> None:
-        self._engine = Engine()
+    def __init__(
+        self,
+        *,
+        memory_limit: str | None = None,
+        threads: int | None = None,
+        spill_dir: Path | None = None,
+    ) -> None:
+        self._engine = Engine(
+            memory_limit=memory_limit, threads=threads, spill_dir=spill_dir
+        )
+        self._indexed_stage: int | None = None
         self._planner = Planner()
         self._closed = False
         self._datasets: dict[str, Path] = {}
