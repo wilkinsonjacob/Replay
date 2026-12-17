@@ -86,6 +86,7 @@ def generate_complex_data(directory: Path, state: Preparation) -> None:
 def main(
     *,
     example: str = "query",
+    lazy: bool = False,
     memory_limit: str | None = None,
     threads: int | None = None,
     spill_dir: Path | None = None,
@@ -117,7 +118,7 @@ def main(
             debugger.register_directory(directory)
             state.cancel.wait(0.5)
             state.phase("Executing transformation stages")
-            debugger.run(sql, dialect="teradata")
+            debugger.run(sql, lazy=lazy, dialect="teradata")
             state.cancel.wait(0.5)
             state.check()
 
@@ -142,10 +143,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--spill-dir", type=Path, help="Parent directory for debugger spill files."
     )
+    parser.add_argument(
+        "--lazy",
+        action="store_true",
+        help="Load intermediate stages on first inspection.",
+    )
     args = parser.parse_args()
     try:
         main(
             example=args.example,
+            lazy=args.lazy,
             memory_limit=args.memory_limit,
             threads=args.threads,
             spill_dir=args.spill_dir,

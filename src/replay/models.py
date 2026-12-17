@@ -54,6 +54,12 @@ class ExecutionResult:
     original_sql: str
     stages: tuple[StageResult, ...]
     equivalent: bool | None
+    planned_stages: tuple[Stage, ...] = field(default=(), repr=False)
+
+    @property
+    def plan(self) -> tuple[Stage, ...]:
+        """Full pipeline, including stages absent from this materialization snapshot."""
+        return self.planned_stages or tuple(item.stage for item in self.stages)
 
 
 @dataclass(frozen=True, slots=True)

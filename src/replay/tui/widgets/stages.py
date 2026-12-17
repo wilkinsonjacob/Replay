@@ -84,26 +84,29 @@ class StageNavigator(OptionList):
         Binding("right", "fold(False)", show=False),
     ]
 
-    def load(self, stages: tuple[StageResult, ...]) -> None:
-        self._titles = {r.stage.id: describe_stage(r.stage) for r in stages}
-        self._groups: dict[str, list[StageResult]] = {}
+    def load(
+        self, stages: tuple[StageResult, ...], plan: tuple[Stage, ...] = ()
+    ) -> None:
+        plan = plan or tuple(r.stage for r in stages)
+        self._titles = {stage.id: describe_stage(stage) for stage in plan}
+        self._groups: dict[str, list[Stage]] = {}
         self._membership: dict[str, str] = {}
         self._closed_groups: set[str] = set()
-        self._deltas: dict[int, int] = {}
-        last = 0
-        for result in stages:
-            stage = result.stage
-            if not stage.starts_branch:
-                self._deltas[stage.id] = result.row_count - last
-            last = result.row_count
+        self._loaded = {r.stage.id: r for r in stages}
+        for stage in plan:
             group = stage.scope or (
                 f"CTE: {stage.cte_name}" if stage.cte_name else "Main Query"
             )
-            self._groups.setdefault(group, []).append(result)
+            self._groups.setdefault(group, []).append(stage)
             self._membership[str(stage.id)] = group
         self._rebuild()
         if stages:
             self.reveal(stages[0].stage.id)
+
+    def sync_loaded(self, stages: tuple[StageResult, ...]) -> None:
+        if len(stages) != len(self._loaded):
+            self._loaded = {item.stage.id: item for item in stages}
+            self._rebuild()
 
     def stage_title(self, stage_id: int) -> str:
         return self._titles[stage_id]
@@ -126,12 +129,21 @@ class StageNavigator(OptionList):
                 )
                 if closed:
                     continue
-            for result in results:
-                stage = result.stage
+            for stage in results:
                 label = Text(no_wrap=True, overflow="ellipsis")
                 label.append(f"{stage.id:02d} ", style="bold cyan")
                 label.append(self.stage_title(stage.id), style="bold")
-                delta = self._deltas.get(stage.id)
+                result = self._loaded.get(stage.id)
+                if result is None:
+                    label.append("\n   On demand", style="dim")
+                    self.add_option(Option(label, id=str(stage.id)))
+                    continue
+                previous = self._loaded.get(stage.id - 1)
+                delta = (
+                    result.row_count - previous.row_count
+                    if previous and not stage.starts_branch
+                    else None
+                )
                 label.append(f"\n   {result.row_count:,} rows", style="dim")
                 if delta:
                     before = result.row_count - delta

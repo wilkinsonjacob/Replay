@@ -112,7 +112,7 @@ class ReplayApp(App[None]):
             self._clear_inspector()
             self._update_status()
             return
-        navigator.load(result.stages)
+        navigator.load(result.stages, result.plan)
         self.select_stage(result.stages[0].stage.id)
         self._update_status()
 
@@ -125,16 +125,13 @@ class ReplayApp(App[None]):
         if result is None:
             return
         current = debugger.get_stage(stage_id)
-        stage_index = next(
-            index
-            for index, stage in enumerate(result.stages)
-            if stage.stage.id == stage_id
-        )
         previous = (
-            result.stages[stage_index - 1]
-            if stage_index and not current.stage.starts_branch
+            debugger.get_stage(stage_id - 1)
+            if stage_id > 1 and not current.stage.starts_branch
             else None
         )
+        result = debugger.result
+        assert result is not None
         page = debugger.page(
             stage_id,
             page=1,
@@ -144,10 +141,11 @@ class ReplayApp(App[None]):
         previous_schema = debugger.schema(previous.stage.id) if previous else None
         self._selected_stage_id = stage_id
         navigator = self.query_one(StageNavigator)
+        navigator.sync_loaded(result.stages)
         navigator.reveal(stage_id)
 
         self.query_one("#sidebar-title", Static).update(
-            f"Pipeline   {stage_id:02d} / {len(result.stages):02d}"
+            f"Pipeline   {stage_id:02d} / {len(result.plan):02d}"
         )
         self.sub_title = current.stage.scope or self.SUB_TITLE or ""
         title = Text()
@@ -250,7 +248,10 @@ class ReplayApp(App[None]):
         result = debugger.result
         content = Text()
 
-        content.append(f"{len(result.stages):,} stages")
+        if len(result.stages) < len(result.plan):
+            content.append(f"{len(result.stages)}/{len(result.plan)} stages loaded")
+        else:
+            content.append(f"{len(result.stages):,} stages")
         content.append(" · ", style="dim")
         content.append(f"{len(debugger.datasets):,} datasets")
         content.append(" · ", style="dim")

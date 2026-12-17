@@ -1263,6 +1263,30 @@ async def test_preparation_success() -> None:
 
 
 @pytest.mark.asyncio
+async def test_lazy_navigation(tui_debugger: Debugger) -> None:
+    snapshot = tui_debugger.run(
+        "SELECT origin FROM flights WHERE passengers > 150 ORDER BY origin", lazy=True
+    )
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        nav = app.query_one(StageNavigator)
+        assert nav.option_count == len(snapshot.plan)
+        assert "On demand" in str(nav.get_option_at_index(1).prompt)
+        assert tui_debugger.result is snapshot
+        await pilot.press("down")
+        await pilot.pause()
+        assert nav.selected_stage_id == 2
+        assert "On demand" not in str(nav.get_option_at_index(1).prompt)
+        assert tui_debugger.result and len(tui_debugger.result.stages) == 3
+        app.select_stage(len(snapshot.plan))
+        await pilot.pause()
+        assert nav.selected_stage_id == len(snapshot.plan)
+        assert app.query_one(MetricsView).previous == tui_debugger.get_stage(
+            len(snapshot.plan) - 1
+        )
+
+
+@pytest.mark.asyncio
 async def test_cte_groups_and_stage_selection(tui_debugger: Debugger) -> None:
     tui_debugger.run("""
         WITH busy AS (SELECT * FROM flights WHERE passengers > 150),

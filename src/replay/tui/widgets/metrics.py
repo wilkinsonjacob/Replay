@@ -108,14 +108,18 @@ class MetricsView(VerticalScroll):
                     ("Column change", f"{self.column_delta:+d}"),
                 ]
             )
-            baseline = next(
-                (
-                    s.row_count
-                    for s in reversed(stages)
-                    if s.stage.id <= current.stage.id and s.stage.starts_branch
-                ),
-                None,
-            )
+            # A skipped branch start must never borrow a different branch's count.
+            baseline = None
+            expected = current.stage.id
+            for item in reversed(stages):
+                if item.stage.id > expected:
+                    continue
+                if item.stage.id != expected:
+                    break
+                if item.stage.starts_branch:
+                    baseline = item.row_count
+                    break
+                expected -= 1
             if baseline is not None:
                 report.append(("Output / branch start", percent(rows, baseline)))
         else:
@@ -145,9 +149,12 @@ class MetricsView(VerticalScroll):
         content = Text()
         result = self._debugger.result if self._debugger else None
         stages = result.stages if result else (current,)
+        partial = result is not None and len(stages) < len(result.plan)
         total = sum(s.execution_time_ms for s in stages)
         report: Report = ()
         if mode == "pipeline":
+            if partial:
+                content.append("Loaded stages only\n", style="yellow")
             content.append(f"PIPELINE  /  {total:,.3f} ms\n", style="bold cyan")
             for item in stages:
                 ms = item.execution_time_ms
@@ -163,6 +170,10 @@ class MetricsView(VerticalScroll):
                 )
         elif mode == "overview":
             report = self._overview(current, stages, total)
+            if partial:
+                content.append(
+                    "Timings and shares cover loaded stages only.\n", style="yellow"
+                )
         elif self._debugger:
             try:
                 report = self._debugger.diagnostics(

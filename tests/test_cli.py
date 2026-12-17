@@ -53,6 +53,18 @@ def test_cli_debug_help() -> None:
     help_text = Text.from_ansi(result.output).plain
     assert "--data" in help_text
     assert "--page-size" in help_text
+    assert "--lazy" in help_text
+
+
+def test_cli_lazy(cli_inputs: tuple[Path, Path]) -> None:
+    sql, data = cli_inputs
+    sql.write_text("SELECT origin FROM flights WHERE passengers > 150 ORDER BY origin")
+    with patch("replay.cli.ReplayApp") as ui:
+        result = runner.invoke(app, ["debug", str(sql), "--data", str(data), "--lazy"])
+    assert result.exit_code == 0
+    snapshot = ui.call_args.args[0].result
+    assert len(snapshot.stages) == 2 < len(snapshot.plan)
+    assert snapshot.equivalent
 
 
 def test_remote_plan_without_credentials(cli_inputs: tuple[Path, Path]) -> None:

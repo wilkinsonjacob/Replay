@@ -2948,7 +2948,8 @@ def test_recursive_pipeline() -> None:
         assert d.preview(len(result.stages)) == ((5,), (4,), (3,), (2,), (1,))
 
 
-def test_volatile_script_is_local(csv_file: Path) -> None:
+@pytest.mark.parametrize("lazy", [False, True])
+def test_volatile_script_is_local(csv_file: Path, lazy: bool) -> None:
     sql = """
         CREATE MULTISET VOLATILE TABLE vt AS (
             SELECT flight_id, ZEROIFNULL(passengers) AS pax FROM ops.flights
@@ -2960,20 +2961,44 @@ def test_volatile_script_is_local(csv_file: Path) -> None:
     """
     with Debugger() as d:
         d.register("ops.flights", csv_file)
-        result = d.run(sql, dialect="teradata")
+        result = d.run(sql, dialect="teradata", lazy=lazy)
         assert result.equivalent
         assert result.original_sql == sql
-        assert d.preview(len(result.stages)) == ((380,),)
+        assert d.preview(len(result.plan)) == ((380,),)
         final = result.stages[-1].stage
         assert "temp.main.stage_" in (final.execution_sql or "")
         assert "temp.main.stage_" not in final.sql
-        assert d.preview(len(result.stages) - 1) == ((1001, 180), (1002, 200))
+        assert d.preview(len(result.plan) - 1) == ((1001, 180), (1002, 200))
+        snapshot = d.result
         with pytest.raises(UnregisteredDatasetError):
             d.run("SELECT * FROM vt")
         with pytest.raises(StageExecutionError):
             d.run("SELECT * FROM ops.flights; SELECT missing FROM ops.flights")
-        assert d.result is result
-        assert d.preview(len(result.stages)) == ((380,),)
+        assert d.result is snapshot
+        assert d.preview(len(result.plan)) == ((380,),)
+        for stage in reversed(result.plan):
+            assert d.get_stage(stage.id).stage == stage
+
+
+def test_lazy_stage_cache_and_rerun(csv_file: Path) -> None:
+    sql = "SELECT origin FROM flights WHERE passengers > 190 ORDER BY origin"
+    with Debugger() as d:
+        d.register("flights", csv_file)
+        initial = d.run(sql, lazy=True, verify=False)
+        assert initial.equivalent is None
+        assert [s.stage.id for s in initial.stages] == [1, len(initial.plan)]
+        assert len(initial.plan) > 2
+        with pytest.raises(StageNotFoundError):
+            d.get_stage(0)
+        loaded = d.get_stage(2)
+        assert d.preview(2)
+        assert d.get_stage(2) is loaded
+        assert d.result and len(d.result.stages) == 3
+        with pytest.raises(StageExecutionError):
+            d.run("SELECT missing FROM flights", lazy=True)
+        assert d.get_stage(2) is loaded
+        d.run(sql, lazy=True)
+        assert d.get_stage(2) is not loaded
 
 
 def test_deep_preview_survives_rollback_and_resets_on_rerun(tmp_path: Path) -> None:

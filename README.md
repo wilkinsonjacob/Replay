@@ -42,6 +42,17 @@ The other examples are `query`, `cte` and `recursive`. To skip the loading scree
 
 ## Working with large datasets
 
+Add `--lazy` to load intermediate stages on demand.
+
+```sh
+uv run examples/scripts/preview_loading.py --example complex --lazy
+uv run replay debug examples/query.sql --data examples/data --lazy
+```
+
+Replay runs the first stage and each statement's final stage up front. Verification stays enabled unless you pass `--no-verify` to `replay debug`. Selecting a stage marked **On demand** runs it and loads the preceding stage when needed for comparison. The first visit can pause navigation. Results stay cached until the next successful run or close. Timings cover loaded stages only. Omit `--lazy` to see every row count and timing immediately.
+
+In Python, use `debugger.run(sql, lazy=True)`. Each result is an immutable snapshot. Read `debugger.result.plan` for the complete plan and `debugger.result.stages` for currently loaded results. Call `debugger.get_stage(id)` to load an individual stage.
+
 ```sh
 uv run replay debug examples/query.sql --data examples/data --memory-limit 512MB --threads 4 --spill-dir .tmp
 ```

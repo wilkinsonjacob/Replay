@@ -164,6 +164,10 @@ def debug(
             help="Number of rows displayed per page.",
         ),
     ] = 100,
+    lazy: Annotated[
+        bool,
+        typer.Option("--lazy", help="Load intermediate stages on first inspection."),
+    ] = False,
     verify: Annotated[
         bool,
         typer.Option(
@@ -296,7 +300,7 @@ def debug(
                 state.phase("Registering local datasets")
                 debugger.register_extractions(results)
                 state.phase("Executing transformation stages")
-                debugger.run(sql, verify=verify, dialect="teradata")
+                debugger.run(sql, lazy=lazy, verify=verify, dialect="teradata")
                 state.check()
                 if save_to is not None:
                     state.phase("Saving snapshot")
@@ -338,7 +342,7 @@ def debug(
                     typer.echo(f"DuckDB: {translated}")
                     return
                 debugger.register_extractions(tables)
-                debugger.run(sql, verify=verify, dialect="teradata")
+                debugger.run(sql, lazy=lazy, verify=verify, dialect="teradata")
                 ReplayApp(debugger, page_size=page_size).run()
                 return
             if data is None:
@@ -353,7 +357,7 @@ def debug(
             if not datasets:
                 raise ValueError("No CSV or Parquet datasets found")
 
-            debugger.run(sql, verify=verify)
+            debugger.run(sql, lazy=lazy, verify=verify)
 
             ReplayApp(
                 debugger,

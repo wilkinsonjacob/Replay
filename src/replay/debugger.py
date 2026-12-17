@@ -1,5 +1,6 @@
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 from types import TracebackType
@@ -142,7 +143,7 @@ class Debugger:
         return tuple(registered)
 
     def get_stage(self, stage_id: int) -> StageResult:
-        """Retrieve metadata for a stage in the latest execution."""
+        """Materialize a deferred stage once and return its metadata."""
         self._ensure_open()
 
         if self._result is None:
@@ -152,7 +153,19 @@ class Debugger:
             if result.stage.id == stage_id:
                 return result
 
-        raise StageNotFoundError(stage_id)
+        plan = self._result.plan
+        if not 1 <= stage_id <= len(plan):
+            raise StageNotFoundError(stage_id)
+
+        try:
+            with self._engine.transaction():
+                loaded = self._execute_stage(plan[stage_id - 1])
+        except duckdb.Error as exc:
+            raise ExecutionError(f"Failed to load stage {stage_id}: {exc}") from exc
+
+        stages = sorted((*self._result.stages, loaded), key=lambda item: item.stage.id)
+        self._result = replace(self._result, stages=tuple(stages))
+        return loaded
 
     def diagnostics(self, stage_id: int, *, columns: bool = False) -> Report:
         """Cache local diagnostic reports for the current successful execution."""
@@ -277,9 +290,14 @@ class Debugger:
         )
 
     def run(
-        self, sql: str, *, verify: bool = True, dialect: str = "duckdb"
+        self,
+        sql: str,
+        *,
+        verify: bool = True,
+        dialect: str = "duckdb",
+        lazy: bool = False,
     ) -> ExecutionResult:
-        """Plan, execute, and optionally verify a complete SQL transformation pipeline."""
+        """In lazy mode, defer intermediate stages until inspection."""
         self._ensure_open()
 
         original_sql = sql
@@ -291,14 +309,22 @@ class Debugger:
             with self._engine.transaction():
                 self._clear_execution()
 
-                results = tuple(self._execute_stage(stage) for stage in stages)
+                # Statement outputs back later volatile reads and verification.
+                results = tuple(
+                    self._execute_stage(stage)
+                    for stage in stages
+                    if not lazy or stage.id == 1 or stage.id in references
+                )
 
                 equivalent = (
                     self._verify_script(references, results) if verify else None
                 )
 
                 result = ExecutionResult(
-                    original_sql=original_sql, stages=results, equivalent=equivalent
+                    original_sql=original_sql,
+                    stages=results,
+                    equivalent=equivalent,
+                    planned_stages=stages if lazy else (),
                 )
         except duckdb.Error as exc:
             raise ExecutionError(f"Pipeline execution failed: {exc}") from exc
@@ -372,10 +398,11 @@ class Debugger:
     ) -> bool:
         """Check every statement and keep the final reference for inspection."""
         equivalent = True
+        outputs = {item.stage.id: item for item in results}
         for stage_id, reference in references.items():
-            if not self._verify_equivalence(reference, results[stage_id - 1]):
+            if not self._verify_equivalence(reference, outputs[stage_id]):
                 equivalent = False
-            if stage_id != len(results):
+            if stage_id != results[-1].stage.id:
                 self._engine.drop(self._REFERENCE_TABLE)
         return equivalent
 
