@@ -157,11 +157,22 @@ class ReplayApp(App[None]):
         self._job = self._executor.submit(work)
         self.set_timer(0.02, self._finish_job)
 
+    def on_metrics_view_requested(self, event: MetricsView.Requested) -> None:
+        debugger = self._debugger
+        if debugger is None or self._job or event.stage_id != self._selected_stage_id:
+            return
+
+        def calculate() -> Callable[[], None]:
+            report = debugger.metric_report(event.stage_id, event.mode)
+            return lambda: self.query_one(MetricsView).show_report(event.mode, report)
+
+        self._start_job(f"Calculating {event.mode}", calculate)
+
     def _finish_job(self) -> None:
         job = self._job
         if job is None:
             return
-        if not job.done():
+        if not job.done() or not self.query(MetricsView):
             if self._cancelling and self._debugger:
                 self._debugger.interrupt()
             self.set_timer(0.03, self._finish_job)

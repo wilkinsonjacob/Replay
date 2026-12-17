@@ -1382,12 +1382,13 @@ async def test_metrics_reports(tui_debugger: Debugger) -> None:
         await pilot.press("3")
         for mode, expected in [
             ("details", "Remaining"),
+            ("size", "Arrow estimate"),
             ("columns", "Median"),
             ("pipeline", "Scan flights"),
             ("overview", "Expansion"),
         ]:
             await pilot.click("#metrics-" + mode)
-            await pilot.pause()
+            await pilot.pause(0.15)
             assert expected in str(app.query_one("#metrics-content", Static).content)
 
 

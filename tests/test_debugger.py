@@ -2980,6 +2980,24 @@ def test_volatile_script_is_local(csv_file: Path, lazy: bool) -> None:
             assert d.get_stage(stage.id).stage == stage
 
 
+def test_lazy_size_report(csv_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def measure(engine: Engine, name: str) -> int:
+        calls.append(name)
+        return 42
+
+    monkeypatch.setattr(Engine, "arrow_size", measure)
+    with Debugger() as d:
+        d.register("flights", csv_file)
+        d.run("SELECT * FROM flights WHERE passengers > 150")
+        assert d.metric_report(2, "details")
+        assert not calls
+        assert dict(d.metric_report(2, "size"))["Arrow estimate"] == "42 bytes"
+        assert d.diagnostics(2)
+        assert len(calls) == 1
+
+
 def test_lru_stage_eviction(csv_file: Path) -> None:
     with Debugger(stage_cache=2) as d:
         d.register("flights", csv_file)

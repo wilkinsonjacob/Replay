@@ -179,9 +179,12 @@ def details(
             report = _groups(engine, query, rows)
         elif stage.operation == Operation.JOIN:
             report = _join(engine, query, rows, current.row_count)
-    size = engine.arrow_size(stage.output_table)
+    return report
+
+
+def output_size(engine: Engine, current: StageResult) -> Report:
+    size = engine.arrow_size(current.stage.output_table)
     return (
-        *report,
         ("", "Output size"),
         ("Arrow estimate", f"{size:,} bytes"),
         (

@@ -1,10 +1,10 @@
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
+from textual.message import Message
 from textual.widgets import Button, Static
 
 from replay.debugger import Debugger
-from replay.exceptions import InspectionError
 from replay.metrics import Report, percent
 from replay.models import Operation, StageResult
 from replay.tui.widgets.stages import describe_stage
@@ -12,6 +12,12 @@ from replay.tui.widgets.stages import describe_stage
 
 class MetricsView(VerticalScroll):
     """Overview and opt-in reports for the selected stage."""
+
+    class Requested(Message):
+        def __init__(self, stage_id: int, mode: str) -> None:
+            super().__init__()
+            self.stage_id = stage_id
+            self.mode = mode
 
     current: StageResult | None = None
     previous: StageResult | None = None
@@ -38,7 +44,7 @@ class MetricsView(VerticalScroll):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="metrics-menu"):
-            for name in ("Overview", "Details", "Columns", "Pipeline"):
+            for name in ("Overview", "Details", "Size", "Columns", "Pipeline"):
                 yield Button(name, id="metrics-" + name.lower(), compact=True)
         yield Static("No stage selected", id="metrics-content", markup=False)
 
@@ -57,8 +63,16 @@ class MetricsView(VerticalScroll):
             Operation.JOIN: "Matches",
             Operation.FILTER: "Filters",
             Operation.AGGREGATE: "Groups",
-        }.get(current.stage.operation, "Size")
-        details.tooltip = "Calculate stage diagnostics and output size"
+        }.get(current.stage.operation, "Details")
+        details.display = current.stage.operation in (
+            Operation.JOIN,
+            Operation.FILTER,
+            Operation.AGGREGATE,
+        )
+        details.tooltip = "Calculate stage diagnostics"
+        self.query_one(
+            "#metrics-size", Button
+        ).tooltip = "Scan the output to estimate Arrow size"
         self.query_one(
             "#metrics-columns", Button
         ).tooltip = "Profile values and missing data in each column"
@@ -175,12 +189,15 @@ class MetricsView(VerticalScroll):
                     "Timings and shares cover loaded stages only.\n", style="yellow"
                 )
         elif self._debugger:
-            try:
-                report = self._debugger.diagnostics(
-                    current.stage.id, columns=mode == "columns"
-                )
-            except InspectionError as exc:
-                content.append(str(exc))
+            self.post_message(self.Requested(current.stage.id, mode))
+            return
+        self.show_report(mode, report, content)
+
+    def show_report(
+        self, mode: str, report: Report, content: Text | None = None
+    ) -> None:
+        if content is None:
+            content = Text()
         for label, value in report:
             if label:
                 content.append(f"{label:<22}", style="dim")

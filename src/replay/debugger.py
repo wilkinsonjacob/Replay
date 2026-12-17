@@ -23,7 +23,7 @@ from replay.exceptions import (
     UnregisteredDatasetError,
     VerificationError,
 )
-from replay.metrics import Report, details, profiles
+from replay.metrics import Report, details, output_size, profiles
 from replay.models import DataPage, ExecutionResult, Operation, Stage, StageResult
 from replay.planner import Planner
 
@@ -69,7 +69,7 @@ class Debugger:
         self._closed = False
         self._datasets: dict[str, Path] = {}
         self._result: ExecutionResult | None = None
-        self._metrics: dict[tuple[int, bool], Report] = {}
+        self._metrics: dict[tuple[int, str], Report] = {}
 
     @property
     def closed(self) -> bool:
@@ -185,8 +185,9 @@ class Debugger:
             self._recent.pop(victim)
             if self._indexed_stage == victim:
                 self._indexed_stage = None
-            for columns in (True, False):
-                self._metrics.pop((victim, columns), None)
+            self._metrics = {
+                key: report for key, report in self._metrics.items() if key[0] != victim
+            }
         self._recent[stage_id] = None
         stages = [item for item in self._result.stages if item.stage.id != victim]
         stages.append(loaded)
@@ -201,20 +202,34 @@ class Debugger:
 
     def diagnostics(self, stage_id: int, *, columns: bool = False) -> Report:
         """Cache local diagnostic reports for the current successful execution."""
+        return self.metric_report(stage_id, "columns" if columns else "combined")
+
+    def metric_report(self, stage_id: int, mode: str) -> Report:
+        """Compute and cache only the requested report."""
         current = self.get_stage(stage_id)
-        key = (stage_id, columns)
-        if key not in self._metrics:
-            previous = (
-                None if current.stage.starts_branch else self.get_stage(stage_id - 1)
+        key = (stage_id, mode)
+        if key in self._metrics:
+            return self._metrics[key]
+        try:
+            report = self._calculate_report(current, mode)
+        except (duckdb.Error, ValueError, OverflowError) as exc:
+            raise InspectionError(f"Unable to inspect stage {stage_id}: {exc}") from exc
+        self._metrics[key] = report
+        return report
+
+    def _calculate_report(self, current: StageResult, mode: str) -> Report:
+        stage_id = current.stage.id
+        if mode == "size":
+            return output_size(self._engine, current)
+        if mode == "combined":
+            return self.metric_report(stage_id, "details") + self.metric_report(
+                stage_id, "size"
             )
-            try:
-                inspect = profiles if columns else details
-                self._metrics[key] = inspect(self._engine, current, previous)
-            except (duckdb.Error, ValueError, OverflowError) as exc:
-                raise InspectionError(
-                    f"Unable to inspect stage {stage_id}: {exc}"
-                ) from exc
-        return self._metrics[key]
+        inspect = {"columns": profiles, "details": details}.get(mode)
+        if inspect is None:
+            raise ValueError(f"Unknown report: {mode}")
+        previous = None if current.stage.starts_branch else self.get_stage(stage_id - 1)
+        return inspect(self._engine, current, previous)
 
     def schema(
         self,
