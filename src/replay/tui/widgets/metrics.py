@@ -44,7 +44,14 @@ class MetricsView(VerticalScroll):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="metrics-menu"):
-            for name in ("Overview", "Details", "Size", "Columns", "Pipeline"):
+            for name in (
+                "Overview",
+                "Details",
+                "Size",
+                "Columns",
+                "Profile",
+                "Pipeline",
+            ):
                 yield Button(name, id="metrics-" + name.lower(), compact=True)
         yield Static("No stage selected", id="metrics-content", markup=False)
 
@@ -76,6 +83,9 @@ class MetricsView(VerticalScroll):
         self.query_one(
             "#metrics-columns", Button
         ).tooltip = "Profile values and missing data in each column"
+        self.query_one(
+            "#metrics-profile", Button
+        ).tooltip = "Run this stage again to rank DuckDB operators by time"
         self._show("overview")
 
     def clear(self) -> None:

@@ -23,7 +23,7 @@ from replay.exceptions import (
     UnregisteredDatasetError,
     VerificationError,
 )
-from replay.metrics import Report, details, output_size, profiles
+from replay.metrics import Report, details, operator_profile, output_size, profiles
 from replay.models import DataPage, ExecutionResult, Operation, Stage, StageResult
 from replay.planner import Planner
 
@@ -223,6 +223,8 @@ class Debugger:
 
     def _calculate_report(self, current: StageResult, mode: str) -> Report:
         stage_id = current.stage.id
+        if mode == "profile":
+            return operator_profile(self._engine, current)
         if mode == "size":
             return output_size(self._engine, current)
         if mode == "combined":

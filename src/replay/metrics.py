@@ -182,6 +182,59 @@ def details(
     return report
 
 
+def operator_profile(engine: Engine, current: StageResult) -> Report:
+    """Rank physical operators by time from a fresh execution."""
+    stage = current.stage
+    plan = engine.profile(stage.execution_sql or stage.sql)
+    query = plan["query"]
+    report: list[tuple[str, str]] = [
+        ("", "PROFILE / fresh query run"),
+        ("Wall time", f"{query['total_time'] * 1000:,.3f} ms"),
+        ("Rows scanned", f"{query['total_rows_scanned']:,}"),
+        ("Spilled", f"{plan['system']['total_bytes_spilled']:,} bytes"),
+        ("", "OPERATORS / longest first"),
+    ]
+    queue = list(plan["operator"])
+    operators = []
+    while queue:
+        node = queue.pop()
+        queue.extend(node.get("children", ()))
+        if node["type"] not in {"RESULT_COLLECTOR", "EXPLAIN_ANALYZE"}:
+            operators.append(node)
+    operators.sort(key=lambda op: op["timing"], reverse=True)
+    for rank, node in enumerate(operators, 1):
+        report.append(("", f"{rank}. {node['name']}"))
+        report.append(
+            (
+                "Time / output",
+                f"{node['timing'] * 1000:,.3f} ms / {node['intermediate_rows']:,} rows",
+            )
+        )
+        for key, value in node.get("extra_info", {}).items():
+            if key in {
+                "Table",
+                "Join Type",
+                "Conditions",
+                "Filters",
+                "Groups",
+                "Aggregates",
+                "Order By",
+                "Projections",
+            }:
+                summary = (
+                    ", ".join(map(str, value))
+                    if isinstance(value, list)
+                    else str(value)
+                )
+                report.append(
+                    (
+                        str(key),
+                        summary if len(summary) <= 160 else summary[:157] + "...",
+                    )
+                )
+    return tuple(report)
+
+
 def output_size(engine: Engine, current: StageResult) -> Report:
     size = engine.arrow_size(current.stage.output_table)
     return (

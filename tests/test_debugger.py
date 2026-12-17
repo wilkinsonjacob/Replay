@@ -2980,6 +2980,23 @@ def test_volatile_script_is_local(csv_file: Path, lazy: bool) -> None:
             assert d.get_stage(stage.id).stage == stage
 
 
+def test_operator_profile(csv_file: Path) -> None:
+    with Debugger(parquet_stages=True) as d:
+        d.register("flights", csv_file)
+        result = d.run(
+            "SELECT origin, SUM(passengers) AS pax FROM flights GROUP BY origin",
+            lazy=True,
+        )
+        last = len(result.plan)
+        rows = d.preview(last)
+        report = d.metric_report(last, "profile")
+        assert any("GROUP_BY" in value for _, value in report)
+        assert any("SCAN" in value for _, value in report)
+        assert report is d.metric_report(last, "profile")
+        assert d.result is result
+        assert d.preview(last) == rows
+
+
 def test_lazy_size_report(csv_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
 

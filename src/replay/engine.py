@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
@@ -179,6 +180,14 @@ class Engine:
         finally:
             timer.cancel()
             timer.join()
+
+    def profile(self, sql: str) -> dict[str, Any]:
+        """Run a planned stage query without replacing its materialized result."""
+        self._bounded(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}")
+        row = self._connection.fetchone()
+        if row is None:
+            raise ValueError("DuckDB returned no profile")
+        return json.loads(row[1])
 
     def arrow_size(self, name: str) -> int:
         """Measure the output in bounded Arrow batches."""

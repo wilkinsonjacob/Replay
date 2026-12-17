@@ -56,7 +56,9 @@ uv run examples/scripts/preview_loading.py --example complex --lazy
 uv run replay debug examples/query.sql --data examples/data --lazy
 ```
 
-Replay runs the first stage and each statement's final stage up front. Verification stays enabled unless you pass `--no-verify` to `replay debug`. Selecting a stage marked **On demand** runs it and loads the preceding stage when needed for comparison. Lazy stage queries run in the background. You can switch tabs or select another stage while waiting. Replay shows the latest selection when ready. Press **Esc** to cancel background work and stay on the last displayed stage. By default results stay cached until the next successful run or close. Use `--stage-cache 4` to enable lazy loading and retain just the four most recently used intermediate stages. The first stage and statement outputs stay available outside this limit. The minimum is two for comparisons. Revisiting an evicted stage runs it again. Timings cover loaded stages only. Omit `--lazy` to see every row count and timing immediately.
+Replay runs the first stage and each statement's final stage up front. Verification stays enabled unless you pass `--no-verify` to `replay debug`. Selecting a stage marked **On demand** runs it and loads the preceding stage when needed for comparison. Lazy stage queries run in the background. You can switch tabs or select another stage while waiting. Replay shows the latest selection when ready. Press **Esc** to cancel background work and stay on the last displayed stage.
+
+By default results stay cached until the next successful run or close. Use `--stage-cache 4` to enable lazy loading and retain just the four most recently used intermediate stages. The first stage and statement outputs stay available outside this limit. The minimum is two for comparisons. Revisiting an evicted stage runs it again. Timings cover loaded stages only. Omit both `--lazy` and `--stage-cache` to see every row count and timing immediately.
 
 In Python, use `debugger.run(sql, lazy=True)`. Each result is an immutable snapshot. Read `debugger.result.plan` for the complete plan and `debugger.result.stages` for currently loaded results. Call `debugger.get_stage(id)` to load an individual stage.
 
@@ -75,6 +77,8 @@ uv run examples/scripts/preview_loading.py --example complex --parquet --parquet
 ```
 
 Under **Metrics**, choose **Size** for an Arrow size estimate or **Columns** for column statistics. Join, filter and group reports run separately. Reports run in the background when requested and stay cached with their stage.
+
+Choose **Metrics → Profile** to rerun the selected stage query with DuckDB's `EXPLAIN ANALYZE`. Replay ranks operators by time and shows output rows and operator details. Parallel operator times can overlap. The profile excludes writing the stage output, so it can differ from the original stage timing. Results are cached until eviction or a new run.
 
 ## How it works
 

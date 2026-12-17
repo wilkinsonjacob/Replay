@@ -1387,6 +1387,7 @@ async def test_metrics_reports(tui_debugger: Debugger) -> None:
         await pilot.press("3")
         for mode, expected in [
             ("details", "Remaining"),
+            ("profile", "OPERATORS"),
             ("size", "Arrow estimate"),
             ("columns", "Median"),
             ("pipeline", "Scan flights"),
