@@ -2052,3 +2052,34 @@ def test_extended_select_plans(sql: str) -> None:
 def test_unsupported_scripts(sql: str) -> None:
     with pytest.raises(UnsupportedSQLError):
         Planner().plan(sql, dialect="teradata")
+
+
+def test_nested_cte_stages_preserve_outer_scope() -> None:
+    sql = """
+        WITH base AS (SELECT * FROM flights),
+        totals AS (
+            WITH busy AS (SELECT * FROM base WHERE passengers > 100)
+            SELECT origin, SUM(passengers) AS pax FROM busy GROUP BY origin
+        )
+        SELECT * FROM totals
+    """
+    stages = Planner().plan(sql)
+    assert [stage.operation for stage in stages] == [
+        Operation.SCAN,
+        Operation.SCAN,
+        Operation.FILTER,
+        Operation.SCAN,
+        Operation.AGGREGATE,
+        Operation.SCAN,
+    ]
+    assert stages[2].scope == "CTE: totals / busy"
+    assert stages[2].cte_name == "busy"
+    assert stages[4].scope == "CTE: totals"
+    assert Planner().sources(sql) == ("flights",)
+    with Engine() as engine:
+        engine.execute(
+            "CREATE TABLE flights AS SELECT 'ATL' AS origin, 125 AS passengers"
+        )
+        for stage in stages:
+            engine.materialize(stage.output_table, stage.sql)
+        assert engine.preview(stages[-1].output_table) == [("ATL", 125)]

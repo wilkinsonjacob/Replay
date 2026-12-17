@@ -256,7 +256,12 @@ class Planner:
         return tuple(stages), references
 
     def _plan_query(
-        self, query: Query, stages: list[Stage], scope: str | None, inherited: int
+        self,
+        query: Query,
+        stages: list[Stage],
+        scope: str | None,
+        inherited: int,
+        owner: str | None = None,
     ) -> None:
         clause = query.args.get("with_")
         for i, cte in enumerate(query.ctes):
@@ -285,8 +290,12 @@ class Planner:
                 block = with_definitions(cte.this, query.ctes[:i])
                 if clause.args.get("recursive") and block.ctes:
                     block.args["with_"].set("recursive", True)
-                self._body(block, stages, label, cte.alias)
-        self._body(query, stages, scope, None)
+                if cte.this.ctes:
+                    # Show inner definitions once, retaining earlier outer CTEs in scope.
+                    self._plan_query(block, stages, label, i, cte.alias)
+                else:
+                    self._body(block, stages, label, cte.alias)
+        self._body(query, stages, scope, owner)
 
     @staticmethod
     def _emit(
