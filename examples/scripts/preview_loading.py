@@ -133,6 +133,7 @@ def main(
     *,
     example: str = "query",
     parquet: bool = False,
+    stage_cache: int | None = None,
     lazy: bool = False,
     memory_limit: str | None = None,
     threads: int | None = None,
@@ -145,7 +146,10 @@ def main(
     with (
         TemporaryDirectory(prefix="replay-demo-") as temp,
         Debugger(
-            memory_limit=memory_limit, threads=threads, spill_dir=spill_dir
+            memory_limit=memory_limit,
+            threads=threads,
+            spill_dir=spill_dir,
+            stage_cache=stage_cache,
         ) as debugger,
     ):
         directory = Path(temp) / "extract"
@@ -206,11 +210,17 @@ if __name__ == "__main__":
     )
     formats.add_argument("--parquet", action="store_true", help="Use Parquet extracts.")
     parser.set_defaults(parquet=False)
+    parser.add_argument(
+        "--stage-cache",
+        type=int,
+        help="Limit cached intermediate stages (min 2). Enables lazy loading.",
+    )
     args = parser.parse_args()
     try:
         main(
             example=args.example,
             parquet=args.parquet,
+            stage_cache=args.stage_cache,
             lazy=args.lazy,
             memory_limit=args.memory_limit,
             threads=args.threads,

@@ -164,6 +164,12 @@ def debug(
             help="Number of rows displayed per page.",
         ),
     ] = 100,
+    stage_cache: Annotated[
+        int | None,
+        typer.Option(
+            min=2, help="Limit cached intermediate stages. Enables lazy loading."
+        ),
+    ] = None,
     lazy: Annotated[
         bool,
         typer.Option("--lazy", help="Load intermediate stages on first inspection."),
@@ -321,7 +327,10 @@ def debug(
             raise ValueError("SQL file is empty")
 
         with Debugger(
-            memory_limit=memory_limit, threads=threads, spill_dir=spill_dir
+            memory_limit=memory_limit,
+            threads=threads,
+            spill_dir=spill_dir,
+            stage_cache=stage_cache,
         ) as debugger:
             if snapshot is not None:
                 planner = Planner()

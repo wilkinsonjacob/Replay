@@ -2980,6 +2980,28 @@ def test_volatile_script_is_local(csv_file: Path, lazy: bool) -> None:
             assert d.get_stage(stage.id).stage == stage
 
 
+def test_lru_stage_eviction(csv_file: Path) -> None:
+    with Debugger(stage_cache=2) as d:
+        d.register("flights", csv_file)
+        result = d.run(
+            "WITH f AS (SELECT origin, passengers FROM flights WHERE passengers > 0) SELECT origin FROM f WHERE passengers > 100 ORDER BY origin"
+        )
+        assert len(result.plan) > 4
+        first = d.get_stage(2)
+        other = d.get_stage(3)
+        assert d.get_stage(2) is first
+        d.get_stage(4)
+        assert d.result and [s.stage.id for s in d.result.stages] == [
+            1,
+            2,
+            4,
+            len(result.plan),
+        ]
+        assert d.get_stage(3) is not other
+        assert d.get_stage(len(result.plan)) is result.stages[-1]
+        assert d.preview(1)
+
+
 def test_lazy_stage_cache_and_rerun(csv_file: Path) -> None:
     sql = "SELECT origin FROM flights WHERE passengers > 190 ORDER BY origin"
     with Debugger() as d:

@@ -104,7 +104,7 @@ class StageNavigator(OptionList):
             self.reveal(stages[0].stage.id)
 
     def sync_loaded(self, stages: tuple[StageResult, ...]) -> None:
-        if len(stages) != len(self._loaded):
+        if self._loaded.keys() != {item.stage.id for item in stages}:
             self._loaded = {item.stage.id: item for item in stages}
             self._rebuild()
 

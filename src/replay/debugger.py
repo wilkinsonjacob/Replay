@@ -52,10 +52,15 @@ class Debugger:
     def __init__(
         self,
         *,
+        stage_cache: int | None = None,
         memory_limit: str | None = None,
         threads: int | None = None,
         spill_dir: Path | None = None,
     ) -> None:
+        if stage_cache is not None and stage_cache < 2:
+            raise ValueError("The stage cache needs at least two slots for comparisons")
+        self._stage_cache = stage_cache
+        self._recent: dict[int, None] = {}
         self._engine = Engine(
             memory_limit=memory_limit, threads=threads, spill_dir=spill_dir
         )
@@ -156,21 +161,43 @@ class Debugger:
 
         for result in self._result.stages:
             if result.stage.id == stage_id:
+                if stage_id in self._recent:
+                    self._recent.pop(stage_id)
+                    self._recent[stage_id] = None
                 return result
 
         plan = self._result.plan
         if not 1 <= stage_id <= len(plan):
             raise StageNotFoundError(stage_id)
 
+        victim = None
+        if self._stage_cache and len(self._recent) >= self._stage_cache:
+            victim = next(iter(self._recent))
         try:
             with self._engine.transaction():
+                if victim is not None:
+                    self._evict(plan[victim - 1])
                 loaded = self._execute_stage(plan[stage_id - 1])
         except duckdb.Error as exc:
             raise ExecutionError(f"Failed to load stage {stage_id}: {exc}") from exc
 
-        stages = sorted((*self._result.stages, loaded), key=lambda item: item.stage.id)
+        if victim is not None:
+            self._recent.pop(victim)
+            if self._indexed_stage == victim:
+                self._indexed_stage = None
+            for columns in (True, False):
+                self._metrics.pop((victim, columns), None)
+        self._recent[stage_id] = None
+        stages = [item for item in self._result.stages if item.stage.id != victim]
+        stages.append(loaded)
+        stages.sort(key=lambda item: item.stage.id)
         self._result = replace(self._result, stages=tuple(stages))
         return loaded
+
+    def _evict(self, stage: Stage) -> None:
+        if self._indexed_stage == stage.id:
+            self._engine.drop("_replay_page_order")
+        self._engine.drop(stage.output_table)
 
     def diagnostics(self, stage_id: int, *, columns: bool = False) -> Report:
         """Cache local diagnostic reports for the current successful execution."""
@@ -305,6 +332,7 @@ class Debugger:
         """In lazy mode, defer intermediate stages until inspection."""
         self._ensure_open()
 
+        lazy = lazy or self._stage_cache is not None
         original_sql = sql
         sql = self._planner.translate(sql, dialect=dialect)
         stages, references = self._planner.plan_script(sql)
@@ -336,6 +364,7 @@ class Debugger:
 
         self._result = result
         self._indexed_stage = None
+        self._recent.clear()
         self._metrics.clear()
 
         return result
