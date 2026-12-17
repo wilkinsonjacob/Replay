@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+import duckdb
+
 from replay.connectors import (
     ExtractionCancelledError,
     ExtractionProgress,
@@ -20,9 +22,14 @@ from replay.tui.extraction import ExtractionApp, Preparation
 EXAMPLES = Path(__file__).resolve().parents[1] / "network"
 
 
-def copy_table(table: TableReference, directory: Path, state: Preparation) -> None:
+def copy_table(
+    table: TableReference,
+    directory: Path,
+    state: Preparation,
+    source_dir: Path = EXAMPLES / "data",
+) -> None:
     """Copy generated CSVs in paced batches. Each record occupies one line."""
-    source = EXAMPLES / "data" / f"{table.name}.csv"
+    source = source_dir / f"{table.name}.csv"
     target = directory / source.name
     started = monotonic()
     with source.open("rb") as stream, target.open("xb") as output:
@@ -57,19 +64,44 @@ def copy_table(table: TableReference, directory: Path, state: Preparation) -> No
             )
 
 
+def generate_complex_data(directory: Path, state: Preparation) -> None:
+    """Build wide station and aircraft histories and three related fact tables."""
+    directory.mkdir(exist_ok=True)
+    with duckdb.connect() as db:
+        db.execute((EXAMPLES / "complex_data.sql").read_text(encoding="utf-8"))
+        for name in (
+            "station_days",
+            "fleet_checks",
+            "departures",
+            "fare_revisions",
+            "recovery_items",
+        ):
+            state.check()
+            db.execute(
+                f"COPY {name} TO ? (FORMAT CSV, HEADER)",
+                [str(directory / f"{name}.csv")],
+            )
+
+
 def main(*, example: str = "query") -> None:
     sql = (EXAMPLES / f"{example}.sql").read_text(encoding="utf-8")
     tables = discover_sources(sql)
     state = Preparation(tables)
     state.phase("Offline demo · Opening example data")
     with TemporaryDirectory(prefix="replay-demo-") as temp, Debugger() as debugger:
-        directory = Path(temp)
+        directory = Path(temp) / "extract"
+        directory.mkdir()
 
         def prepare() -> None:
+            source_dir = EXAMPLES / "data"
+            if example == "complex":
+                state.phase("Offline demo · Generating five airline datasets")
+                source_dir = Path(temp) / "sources"
+                generate_complex_data(source_dir, state)
             state.phase("Offline demo · Extracting source tables")
             for table in tables:
                 state.check()
-                copy_table(table, directory, state)
+                copy_table(table, directory, state, source_dir)
             state.phase("Registering local datasets")
             debugger.register_directory(directory)
             state.cancel.wait(0.5)
@@ -88,6 +120,8 @@ def main(*, example: str = "query") -> None:
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--example", choices=("query", "cte", "advanced", "recursive"), default="query"
+        "--example",
+        choices=("query", "cte", "advanced", "recursive", "complex"),
+        default="query",
     )
     main(example=parser.parse_args().example)

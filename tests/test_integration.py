@@ -1013,3 +1013,26 @@ def test_discover_extract_and_debug_two_local_tables(tmp_path: Path) -> None:
         debugger.register_extractions(results)
         execution = debugger.run(sql)
         assert execution is not None
+
+
+def test_complex_airline_example(tmp_path: Path) -> None:
+    root = Path(__file__).parents[1] / "examples" / "network"
+    sql = (root / "complex.sql").read_text(encoding="utf8")
+    tables = discover_sources(sql)
+    assert len(tables) == 5
+    with duckdb.connect() as db:
+        db.execute((root / "complex_data.sql").read_text(encoding="utf8"))
+        for table in tables:
+            db.execute(
+                f"COPY {table.name} TO ? (FORMAT CSV, HEADER)",
+                [str(tmp_path / f"{table.name}.csv")],
+            )
+    with Debugger() as debugger:
+        debugger.register_directory(tmp_path)
+        result = debugger.run(sql, dialect="teradata")
+        assert result.equivalent is True
+        assert len(result.stages) == 50
+        assert len(debugger.get_stage(1).columns) == 123
+        assert len(debugger.get_stage(6).columns) == 116
+        assert debugger.get_stage(20).row_count < debugger.get_stage(19).row_count
+        assert debugger.get_stage(50).row_count > 0

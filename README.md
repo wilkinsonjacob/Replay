@@ -10,11 +10,28 @@ Install [uv](https://docs.astral.sh/uv/) and run these commands from the reposit
 uv run replay debug examples/query.sql --data examples/data
 ```
 
-Use the arrow keys to select a stage. Press **1** for data, **2** for SQL changes, **3** for metrics and **4** for the schema. Press **?** for more shortcuts or **q** to quit.
+Use the up and down arrows in the pipeline to move between stages. The stage heading shows the input and output row counts when they differ. Each new branch starts its own comparison.
+
+| Key | What to inspect |
+| --- | --- |
+| **1** | Browse rows with **p** and **n** for previous and next page |
+| **2** | See the SQL with added or modified lines highlighted |
+| **3** | Check performance, join matches, filters, groups and column profiles |
+| **4** | See which columns appeared, disappeared or changed type |
+
+Press **f** to hide or show the sidebar and **s** to focus the pipeline. In narrow terminals, choose a stage with the arrow keys and press **Enter** to return. Press **?** for more shortcuts or **q** to quit.
 
 ## Explore larger queries
 
-Generate the synthetic airline network once, then launch a preview. The loading screen copies local data in batches before opening the debugger.
+For a self-contained 50-stage investigation of airline recovery costs, run
+
+```sh
+uv run examples/scripts/preview_loading.py --example complex
+```
+
+This preview generates five temporary tables on each run. Inspect the hourly station readings at stage 1 (123 columns) and aircraft histories at stage 6 (116 columns). Stage 20 keeps the latest fare revision per cabin. Stages 30 and 31 join revenue and expenses. Stage 37 compares each flight bank with its prior week, rolling average and regional peers.
+
+For the other previews, generate the synthetic airline network once. The loading screen copies local data in batches before opening the debugger.
 
 ```sh
 uv run examples/scripts/generate_network.py
