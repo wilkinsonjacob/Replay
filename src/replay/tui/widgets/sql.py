@@ -3,11 +3,12 @@ from difflib import SequenceMatcher
 import sqlglot
 from rich.syntax import Syntax
 from sqlglot.errors import SqlglotError
+from sqlglot.tokens import TokenType
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.widgets import Static
 
-from replay.models import Stage
+from replay.models import Operation, Stage
 
 
 def _format_sql(sql: str) -> str:
@@ -15,6 +16,32 @@ def _format_sql(sql: str) -> str:
         return sqlglot.parse_one(sql, read="duckdb").sql(dialect="duckdb", pretty=True)
     except SqlglotError:
         return sql
+
+
+def _block_lines(formatted: str, operation: Operation) -> set[int]:
+    """Find the new query outside earlier WITH definitions and derived inputs."""
+    try:
+        tokens = sqlglot.tokenize(formatted, dialect="duckdb")
+    except SqlglotError:
+        return set()
+    depth = 0
+    started = False
+    changed: set[int] = set()
+    for token in tokens:
+        kind = token.token_type
+        if kind == TokenType.R_PAREN:
+            depth -= 1
+        if not depth and kind == TokenType.SELECT:
+            started = True
+        if operation == Operation.UNION:
+            # Both inputs have already been shown in their own stages.
+            if not depth and kind == TokenType.UNION:
+                changed.add(token.line)
+        elif started and (not depth or operation != Operation.SCAN):
+            changed.add(token.line)
+        if kind == TokenType.L_PAREN:
+            depth += 1
+    return changed
 
 
 class SQLView(VerticalScroll):
@@ -38,8 +65,16 @@ class SQLView(VerticalScroll):
         formatted = _format_sql(stage.sql)
         lines = formatted.splitlines()
         changed: set[int] = set()
-        summary = "Initial SQL"
-        if previous:
+        if stage.starts_branch:
+            changed = _block_lines(formatted, stage.operation)
+            summary = "New query block"
+            if stage.operation == Operation.UNION:
+                summary = "Combine query blocks"
+            if changed:
+                summary += (
+                    f"  ·  {len(changed)} new line{'s' if len(changed) != 1 else ''}"
+                )
+        elif previous:
             before = _format_sql(previous.sql).splitlines()
             diff = SequenceMatcher(None, before, lines, autojunk=False)
             ranges = []
@@ -51,8 +86,10 @@ class SQLView(VerticalScroll):
                     )
             detail = "No added or modified lines"
             if ranges:
-                detail = "New or modified · " + ", ".join(ranges)
+                detail = "Changed lines " + ", ".join(ranges)
             summary = f"vs stage {previous.id:02d}  ·  {detail}"
+        else:
+            summary = "Stage SQL"
         self.query_one("#sql-summary", Static).update(summary)
         syntax = Syntax(
             formatted,
@@ -75,7 +112,15 @@ class SQLView(VerticalScroll):
         self.call_after_refresh(self._reveal_change)
 
     def _reveal_change(self) -> None:
-        self.scroll_to(y=max(0, self._first_change - 4), animate=False)
+        # Wrapped SQL can occupy many more screen rows than source lines.
+        content = self.query_one("#sql-content", Static)
+        target = self._first_change - 1
+        if target and content.size.width:
+            for row in range(target, content.size.height):
+                if content.render_line(row).text.startswith(("❱ ", "> ")):
+                    target = row
+                    break
+        self.scroll_to(y=max(0, target - 3), animate=False)
 
     def clear(self) -> None:
         self._sql = None

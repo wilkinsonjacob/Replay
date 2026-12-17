@@ -9,6 +9,7 @@ from textual.app import App, ComposeResult
 from textual.widgets import Button, DataTable, Static
 
 from replay.debugger import Debugger
+from replay.planner import Planner
 from replay.tui.widgets import (
     DataView,
     MetricsView,
@@ -249,7 +250,32 @@ async def test_sql_view_highlights_only_new_filter(debugger: Debugger) -> None:
         ] == ["WHERE", "passengers > 150"]
         view.load(first.stage)
         assert isinstance(content.content, Syntax)
-        assert not content.content.highlight_lines
+        assert content.content.highlight_lines == {1, 2, 3}
+
+
+@pytest.mark.asyncio
+async def test_sql_view_highlights_new_blocks_in_advanced_example() -> None:
+    path = Path(__file__).parents[1] / "examples/network/advanced.sql"
+    stages = Planner().plan(path.read_text(encoding="utf-8"), dialect="teradata")
+    app = WidgetApp()
+    async with app.run_test():
+        view = app.query_one(SQLView)
+
+        def highlighted(number: int) -> list[str]:
+            view.load(stages[number - 1])
+            syntax = view.query_one("#sql-content", Static).content
+            assert isinstance(syntax, Syntax)
+            lines = syntax.code.splitlines()
+            return [lines[i - 1].strip() for i in sorted(syntax.highlight_lines)]
+
+        assert highlighted(6) == ["SELECT", "*", "FROM route_month AS m"]
+        for number, month in [(10, "2026-02-01"), (11, "2026-03-01")]:
+            lines = highlighted(number)
+            assert "FROM ranked" in lines
+            assert any(month in line for line in lines)
+            assert "FROM route_month AS m" not in lines
+        assert highlighted(12) == ["UNION ALL"]
+        assert highlighted(13) == ["SELECT", "*", "FROM (", ") AS finalists"]
 
 
 @pytest.mark.asyncio
