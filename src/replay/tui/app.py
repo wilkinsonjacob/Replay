@@ -236,8 +236,11 @@ class ReplayApp(App[None]):
         def display() -> None:
             self._selected_stage_id = stage_id
             navigator = self.query_one(StageNavigator)
-            navigator.sync_loaded(result.stages)
-            navigator.reveal(stage_id)
+            # Rebuilding the list posts highlight events that can otherwise
+            # supersede a newer request after this callback returns.
+            with navigator.prevent(OptionList.OptionHighlighted):
+                navigator.sync_loaded(result.stages)
+                navigator.reveal(stage_id)
 
             self.query_one("#sidebar-title", Static).update(
                 f"Pipeline   {stage_id:02d} / {len(result.plan):02d}"

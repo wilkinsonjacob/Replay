@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -1263,6 +1264,12 @@ async def test_preparation_success() -> None:
     assert app.return_value is True
 
 
+async def wait_for_stage(app: ReplayApp, stage_id: int) -> None:
+    async with asyncio.timeout(3):
+        while app.selected_stage_id != stage_id:
+            await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
 async def test_cancel_active_query(tui_debugger: Debugger) -> None:
     tui_debugger.run(
@@ -1285,8 +1292,7 @@ async def test_cancel_active_query(tui_debugger: Debugger) -> None:
             await pilot.pause(0.2)
             assert app.selected_stage_id == 1
         app.select_stage(2)
-        await pilot.pause(0.2)
-        assert app.selected_stage_id == 2
+        await wait_for_stage(app, 2)
         assert tui_debugger.preview(2)
 
 
@@ -1316,8 +1322,7 @@ async def test_background_navigation(tui_debugger: Debugger) -> None:
                 app.select_stage(3)
             finally:
                 release.set()
-            await pilot.pause(0.3)
-            assert app.selected_stage_id == 3
+            await wait_for_stage(app, 3)
 
 
 @pytest.mark.asyncio
@@ -1332,12 +1337,12 @@ async def test_lazy_navigation(tui_debugger: Debugger) -> None:
         assert "On demand" in str(nav.get_option_at_index(1).prompt)
         assert tui_debugger.result is snapshot
         await pilot.press("down")
-        await pilot.pause()
+        await wait_for_stage(app, 2)
         assert nav.selected_stage_id == 2
         assert "On demand" not in str(nav.get_option_at_index(1).prompt)
         assert tui_debugger.result and len(tui_debugger.result.stages) == 3
         app.select_stage(len(snapshot.plan))
-        await pilot.pause()
+        await wait_for_stage(app, len(snapshot.plan))
         assert nav.selected_stage_id == len(snapshot.plan)
         assert app.query_one(MetricsView).previous == tui_debugger.get_stage(
             len(snapshot.plan) - 1
