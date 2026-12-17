@@ -68,6 +68,12 @@ All three options are optional. The memory limit applies to DuckDB's buffer mana
 
 Replay reuses completed volatile tables across statements. Verification still runs the expanded SQL independently. For unordered stages, browsing past the first 10,000 rows builds a sorted list of row positions. The first deep page pays the sorting cost. Later pages reuse the list, which takes about 8 MB per million rows before overhead. Replay keeps one such list at a time.
 
+Use `--parquet-stages` to write compatible stage and verification outputs to temporary Parquet files. This works independently of the preview's `--parquet` input format. Files live under `--spill-dir` or the system temporary directory and are removed on eviction, replacement or close. Unsupported column types use DuckDB tables. Parquet stages skip the row-position cache. Source registration and sorting still require DuckDB resources.
+
+```sh
+uv run examples/scripts/preview_loading.py --example complex --parquet --parquet-stages --stage-cache 4 --memory-limit 512MB --threads 4
+```
+
 Under **Metrics**, choose **Size** for an Arrow size estimate or **Columns** for column statistics. Join, filter and group reports run separately. Reports run in the background when requested and stay cached with their stage.
 
 ## How it works

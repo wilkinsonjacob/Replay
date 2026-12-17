@@ -1,11 +1,12 @@
 import re
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Timer
 from types import TracebackType
 from typing import Any, Self
+from uuid import uuid4
 
 import duckdb
 
@@ -14,6 +15,7 @@ class Engine:
     def __init__(
         self,
         *,
+        parquet_stages: bool = False,
         memory_limit: str | None = None,
         threads: int | None = None,
         spill_dir: Path | None = None,
@@ -30,9 +32,14 @@ class Engine:
             if not match or float(match[1]) <= 0:
                 raise ValueError("Use a positive memory limit such as 512MB")
             config["memory_limit"] = memory_limit
+        self._stage_dir: TemporaryDirectory[str] | None = None
+        self._files: dict[str, Path] = {}
+        self._created: set[Path] | None = None
         self._spill: TemporaryDirectory[str] | None = None
         if spill_dir is not None:
             spill_dir.mkdir(parents=True, exist_ok=True)
+        if parquet_stages:
+            self._stage_dir = TemporaryDirectory(prefix="replay-stages-", dir=spill_dir)
         if spill_dir is not None or memory_limit is not None:
             self._spill = TemporaryDirectory(prefix="replay-spill-", dir=spill_dir)
             config["temp_directory"] = self._spill.name
@@ -41,6 +48,8 @@ class Engine:
         except duckdb.Error as exc:
             if self._spill:
                 self._spill.cleanup()
+            if self._stage_dir:
+                self._stage_dir.cleanup()
             raise ValueError(f"Cannot initialize DuckDB: {exc}") from exc
 
     def interrupt(self) -> None:
@@ -51,6 +60,8 @@ class Engine:
         try:
             self._connection.close()
         finally:
+            if self._stage_dir:
+                self._stage_dir.cleanup()
             if self._spill:
                 self._spill.cleanup()
 
@@ -99,7 +110,64 @@ class Engine:
 
     def materialize(self, name: str, sql: str) -> None:
         self._validate_identifier(name)
-        command = f'CREATE TEMP TABLE "{name}" AS {sql}'
+        if self._stage_dir and self._write_parquet(
+            name, sql, Path(self._stage_dir.name)
+        ):
+            return
+        self._bounded(f'CREATE TEMP TABLE "{name}" AS {sql}')
+
+    def is_parquet(self, name: str) -> bool:
+        return name in self._files
+
+    def _write_parquet(self, name: str, sql: str, directory: Path) -> bool:
+        # Inspect the bound schema without executing the stage. Keep types without
+        # a lossless Parquet mapping in DuckDB instead of silently changing them.
+        columns = self.execute(f"DESCRIBE SELECT * FROM ({sql}) AS source").fetchall()
+        safe = {
+            "BOOLEAN",
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "UTINYINT",
+            "USMALLINT",
+            "UINTEGER",
+            "UBIGINT",
+            "FLOAT",
+            "DOUBLE",
+            "VARCHAR",
+            "BLOB",
+            "DATE",
+            "TIMESTAMP",
+            "TIME",
+        }
+        encode, decode = [], []
+        for column, dtype, *_ in columns:
+            key = '"' + column.replace('"', '""') + '"'
+            if dtype in ("HUGEINT", "UHUGEINT"):
+                encode.append(f"{key}::VARCHAR AS {key}")
+                decode.append(f"{key}::{dtype} AS {key}")
+            elif dtype in safe or dtype.startswith("DECIMAL("):
+                encode.append(key)
+                decode.append(key)
+            else:
+                return False
+        path = directory / (uuid4().hex + ".parquet")
+        literal = str(path).replace("'", "''")
+        if self._created is not None:
+            self._created.add(path)
+        projection = ", ".join(encode)
+        self._bounded(
+            f"COPY (SELECT {projection} FROM ({sql}) AS source) TO '{literal}' (FORMAT PARQUET)"
+        )
+        projection = ", ".join(decode)
+        self.execute(f"""CREATE TEMP VIEW "{name}" AS SELECT {projection}
+                     FROM read_parquet('{literal}', hive_partitioning=false)""")
+        self._files[name] = path
+        return True
+
+    def _bounded(self, command: str) -> None:
+        sql = command
         if not re.search(r"\bWITH\s+RECURSIVE\b", sql, re.IGNORECASE):
             self.execute(command)
             return
@@ -174,7 +242,13 @@ class Engine:
 
         clause = "IF EXISTS " if if_exists else ""
 
-        self.execute(f'DROP TABLE {clause}"{name}"')
+        if name in self._files:
+            self.execute(f'DROP VIEW {clause}"{name}"')
+            path = self._files.pop(name)
+            if self._created is None:
+                path.unlink(missing_ok=True)
+        else:
+            self.execute(f'DROP TABLE {clause}"{name}"')
 
     def preview(
         self, name: str, *, limit: int = 100, offset: int = 0, ordered: bool = False
@@ -203,18 +277,30 @@ class Engine:
     def transaction(self) -> Generator[None]:
         """Execute database operations within a transaction."""
         self._connection.begin()
+        # DuckDB rolls back views but filesystem changes need their own cleanup.
+        before = self._files.copy()
+        created: set[Path] = set()
+        self._created = created
 
         try:
             yield
             self._connection.commit()
 
         except BaseException as exc:
+            self._files = before
             try:
                 self._connection.rollback()
             except duckdb.Error as rollback_error:
                 exc.add_note(f"Transaction rollback failed: {rollback_error}")
 
             raise
+        finally:
+            self._created = None
+            obsolete = (set(before.values()) | created) - set(self._files.values())
+            for path in obsolete:
+                # Retry locked files at session cleanup on Windows.
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
 
     @staticmethod
     def _validate_identifier(name: str) -> None:

@@ -2998,6 +2998,26 @@ def test_lazy_size_report(csv_file: Path, monkeypatch: pytest.MonkeyPatch) -> No
         assert len(calls) == 1
 
 
+def test_parquet_stages_and_rollback(csv_file: Path, tmp_path: Path) -> None:
+    with Debugger(parquet_stages=True, spill_dir=tmp_path, stage_cache=2) as d:
+        d.register("flights", csv_file)
+        result = d.run(
+            "SELECT flight_id, 12345678901234567890::HUGEINT AS big FROM flights WHERE passengers > 0 ORDER BY flight_id DESC"
+        )
+        assert result.equivalent
+        last = len(result.plan)
+        assert d.preview(last)[0] == (1002, 12345678901234567890)
+        files = set(tmp_path.glob("replay-stages-*/*.parquet"))
+        assert len(files) == 3
+        with pytest.raises(StageExecutionError):
+            d.run("SELECT missing FROM flights")
+        assert set(tmp_path.glob("replay-stages-*/*.parquet")) == files
+        assert d.preview(last)[0][0] == 1002
+        d.run("SELECT * FROM flights")
+        assert not any(path.exists() for path in files)
+    assert not list(tmp_path.glob("replay-stages-*"))
+
+
 def test_lru_stage_eviction(csv_file: Path) -> None:
     with Debugger(stage_cache=2) as d:
         d.register("flights", csv_file)

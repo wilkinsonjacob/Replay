@@ -52,6 +52,7 @@ class Debugger:
     def __init__(
         self,
         *,
+        parquet_stages: bool = False,
         stage_cache: int | None = None,
         memory_limit: str | None = None,
         threads: int | None = None,
@@ -62,7 +63,10 @@ class Debugger:
         self._stage_cache = stage_cache
         self._recent: dict[int, None] = {}
         self._engine = Engine(
-            memory_limit=memory_limit, threads=threads, spill_dir=spill_dir
+            parquet_stages=parquet_stages,
+            memory_limit=memory_limit,
+            threads=threads,
+            spill_dir=spill_dir,
         )
         self._indexed_stage: int | None = None
         self._planner = Planner()
@@ -262,6 +266,7 @@ class Debugger:
                 and 0 <= offset < result.row_count
                 and (offset >= 10_000 or self._indexed_stage == stage_id)
                 and result.stage.operation != Operation.ORDER
+                and not self._engine.is_parquet(result.stage.output_table)
                 and all(c.lower() != "rowid" for c in result.columns)
             ):
                 return self._indexed_preview(result, limit, offset)

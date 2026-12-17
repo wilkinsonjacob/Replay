@@ -164,6 +164,13 @@ def debug(
             help="Number of rows displayed per page.",
         ),
     ] = 100,
+    parquet_stages: Annotated[
+        bool,
+        typer.Option(
+            "--parquet-stages",
+            help="Store compatible stage outputs in temporary Parquet files.",
+        ),
+    ] = False,
     stage_cache: Annotated[
         int | None,
         typer.Option(
@@ -330,6 +337,7 @@ def debug(
             memory_limit=memory_limit,
             threads=threads,
             spill_dir=spill_dir,
+            parquet_stages=parquet_stages,
             stage_cache=stage_cache,
         ) as debugger:
             if snapshot is not None:

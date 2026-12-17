@@ -133,6 +133,7 @@ def main(
     *,
     example: str = "query",
     parquet: bool = False,
+    parquet_stages: bool = False,
     stage_cache: int | None = None,
     lazy: bool = False,
     memory_limit: str | None = None,
@@ -149,6 +150,7 @@ def main(
             memory_limit=memory_limit,
             threads=threads,
             spill_dir=spill_dir,
+            parquet_stages=parquet_stages,
             stage_cache=stage_cache,
         ) as debugger,
     ):
@@ -215,11 +217,17 @@ if __name__ == "__main__":
         type=int,
         help="Limit cached intermediate stages (min 2). Enables lazy loading.",
     )
+    parser.add_argument(
+        "--parquet-stages",
+        action="store_true",
+        help="Use temporary Parquet stage outputs.",
+    )
     args = parser.parse_args()
     try:
         main(
             example=args.example,
             parquet=args.parquet,
+            parquet_stages=args.parquet_stages,
             stage_cache=args.stage_cache,
             lazy=args.lazy,
             memory_limit=args.memory_limit,
