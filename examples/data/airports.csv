@@ -1,0 +1,9 @@
+airport_code,region,airport_type
+ATL,Southeast,Hub
+JFK,Northeast,Hub
+LAX,West,Hub
+DTW,Midwest,Hub
+SEA,West,Hub
+BOS,Northeast,Focus
+MIA,Southeast,Focus
+ORD,Midwest,Focus
