@@ -26,6 +26,7 @@ from replay.connectors import (
 from replay.debugger import Debugger
 from replay.engine import Engine
 from replay.exceptions import InspectionError, StageNotFoundError
+from replay.models import StageResult
 from replay.tui import ReplayApp
 from replay.tui.extraction import ExtractionApp, Preparation
 from replay.tui.screens import HelpScreen
@@ -1260,6 +1261,36 @@ async def test_preparation_success() -> None:
     async with app.run_test() as pilot:
         await pilot.pause(0.25)
     assert app.return_value is True
+
+
+@pytest.mark.asyncio
+async def test_background_navigation(tui_debugger: Debugger) -> None:
+    tui_debugger.run(
+        "SELECT origin FROM flights WHERE passengers > 150 ORDER BY origin", lazy=True
+    )
+    app = ReplayApp(tui_debugger)
+    started, release = Event(), Event()
+    original = tui_debugger.get_stage
+
+    def delayed(stage_id: int) -> StageResult:
+        if stage_id == 2:
+            started.set()
+            assert release.wait(3)
+        return original(stage_id)
+
+    async with app.run_test() as pilot:
+        with patch.object(tui_debugger, "get_stage", side_effect=delayed):
+            app.select_stage(2)
+            try:
+                await pilot.press("2")
+                assert started.is_set()
+                assert app.selected_stage_id == 1
+                assert app.query_one(TabbedContent).active == "sql-tab"
+                app.select_stage(3)
+            finally:
+                release.set()
+            await pilot.pause(0.3)
+            assert app.selected_stage_id == 3
 
 
 @pytest.mark.asyncio

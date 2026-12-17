@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -47,6 +50,10 @@ class ReplayApp(App[None]):
         super().__init__()
         if page_size <= 0:
             raise ValueError("Page size must be positive")
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._job: Future[Callable[[], None]] | None = None
+        self._pending: int | None = None
+        self._busy = ""
         self._debugger = debugger
         self._page_size = page_size
         self._selected_stage_id: int | None = None
@@ -124,6 +131,55 @@ class ReplayApp(App[None]):
         result = debugger.result
         if result is None:
             return
+        if self._job is not None:
+            self._pending = stage_id
+            return
+        if (
+            result.planned_stages
+            and stage_id != self._selected_stage_id
+            and self._selected_stage_id is not None
+        ):
+            self._start_job(
+                f"Loading stage {stage_id:02d}",
+                lambda: self._read_stage(debugger, stage_id),
+            )
+            return
+        self._read_stage(debugger, stage_id)()
+
+    def _start_job(self, label: str, work: Callable[[], Callable[[], None]]) -> None:
+        """Serialize DuckDB work and apply its result on the UI thread."""
+        self._busy = label
+        self.query_one(MetricsView).disabled = True
+        self._update_status()
+        self._job = self._executor.submit(work)
+        self.set_timer(0.02, self._finish_job)
+
+    def _finish_job(self) -> None:
+        job = self._job
+        if job is None:
+            return
+        if not job.done():
+            self.set_timer(0.03, self._finish_job)
+            return
+        self._job = None
+        self._busy = ""
+        self.query_one(MetricsView).disabled = False
+        self._update_status()
+        if self._pending is not None:
+            stage_id, self._pending = self._pending, None
+            self.select_stage(stage_id)
+            return
+        try:
+            job.result()()
+        except Exception as exc:
+            self._notify_error("Inspection failed", exc)
+            if self._selected_stage_id is not None:
+                self.query_one(StageNavigator).reveal(self._selected_stage_id)
+
+    def on_unmount(self) -> None:
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+    def _read_stage(self, debugger: Debugger, stage_id: int) -> Callable[[], None]:
         current = debugger.get_stage(stage_id)
         previous = (
             debugger.get_stage(stage_id - 1)
@@ -139,49 +195,54 @@ class ReplayApp(App[None]):
         )
         schema = debugger.schema(stage_id)
         previous_schema = debugger.schema(previous.stage.id) if previous else None
-        self._selected_stage_id = stage_id
-        navigator = self.query_one(StageNavigator)
-        navigator.sync_loaded(result.stages)
-        navigator.reveal(stage_id)
 
-        self.query_one("#sidebar-title", Static).update(
-            f"Pipeline   {stage_id:02d} / {len(result.plan):02d}"
-        )
-        self.sub_title = current.stage.scope or self.SUB_TITLE or ""
-        title = Text()
-        title.append(f"Stage {stage_id:02d}  ", style="bold cyan")
-        title.append(navigator.stage_title(stage_id), style="bold")
-        title.append("\n")
-        if previous and previous.row_count != current.row_count:
-            title.append(f"{previous.row_count:,} → ", style="dim")
-        title.append(f"{current.row_count:,} rows", style="bold")
-        delta = current.row_count - previous.row_count if previous else 0
-        if delta:
-            title.append(
-                f"  ({delta:+,})", style="bold yellow" if delta < 0 else "bold green"
+        def display() -> None:
+            self._selected_stage_id = stage_id
+            navigator = self.query_one(StageNavigator)
+            navigator.sync_loaded(result.stages)
+            navigator.reveal(stage_id)
+
+            self.query_one("#sidebar-title", Static).update(
+                f"Pipeline   {stage_id:02d} / {len(result.plan):02d}"
             )
-        title.append(f"  ·  {len(current.columns):,} columns")
-        if (
-            previous
-            and not delta
-            and (column_change := len(current.columns) - len(previous.columns))
-        ):
-            title.append(f"  ({column_change:+,})", style="cyan")
+            self.sub_title = current.stage.scope or self.SUB_TITLE or ""
+            title = Text()
+            title.append(f"Stage {stage_id:02d}  ", style="bold cyan")
+            title.append(navigator.stage_title(stage_id), style="bold")
+            title.append("\n")
+            if previous and previous.row_count != current.row_count:
+                title.append(f"{previous.row_count:,} → ", style="dim")
+            title.append(f"{current.row_count:,} rows", style="bold")
+            delta = current.row_count - previous.row_count if previous else 0
+            if delta:
+                title.append(
+                    f"  ({delta:+,})",
+                    style="bold yellow" if delta < 0 else "bold green",
+                )
+            title.append(f"  ·  {len(current.columns):,} columns")
+            if (
+                previous
+                and not delta
+                and (column_change := len(current.columns) - len(previous.columns))
+            ):
+                title.append(f"  ({column_change:+,})", style="cyan")
 
-        self.query_one("#stage-title", Static).update(title)
-        self.query_one(DataView).load(page)
-        self.query_one(SQLView).load(
-            current.stage, previous.stage if previous else None
-        )
-        self.query_one(MetricsView).load(current, previous, debugger=debugger)
-        self.query_one(SchemaView).load(schema, previous_schema)
-        self._update_status()
+            self.query_one("#stage-title", Static).update(title)
+            self.query_one(DataView).load(page)
+            self.query_one(SQLView).load(
+                current.stage, previous.stage if previous else None
+            )
+            self.query_one(MetricsView).load(current, previous, debugger=debugger)
+            self.query_one(SchemaView).load(schema, previous_schema)
+            self._update_status()
+
+        return display
 
     def load_page(self, page: int) -> None:
         """Load a different page of the selected stage."""
         debugger = self._debugger
         stage_id = self._selected_stage_id
-        if debugger is None or stage_id is None:
+        if debugger is None or stage_id is None or self._job is not None:
             return
         data_page = debugger.page(
             stage_id,
@@ -203,7 +264,7 @@ class ReplayApp(App[None]):
         stage_id = navigator.selected_stage_id
         if stage_id is None:
             return
-        if stage_id == self._selected_stage_id:
+        if stage_id == self._selected_stage_id and self._job is None:
             return
 
         try:
@@ -239,6 +300,9 @@ class ReplayApp(App[None]):
         """Display execution and equivalence verification status."""
 
         status = self.query_one("#status-bar", Static)
+        if self._busy:
+            status.update(self._busy + "...")
+            return
         debugger = self._debugger
 
         if debugger is None or debugger.result is None:
