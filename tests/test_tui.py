@@ -1264,6 +1264,33 @@ async def test_preparation_success() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancel_active_query(tui_debugger: Debugger) -> None:
+    tui_debugger.run(
+        "SELECT origin FROM flights WHERE passengers > 150 ORDER BY origin", lazy=True
+    )
+    original = Engine.materialize
+    started = Event()
+
+    def slow(engine: Engine, name: str, sql: str) -> None:
+        started.set()
+        original(engine, name, "SELECT sum(hash(i)) FROM range(10000000000) t(i)")
+
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        with patch.object(Engine, "materialize", slow):
+            app.select_stage(2)
+            await pilot.pause(0.08)
+            assert started.is_set()
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            assert app.selected_stage_id == 1
+        app.select_stage(2)
+        await pilot.pause(0.2)
+        assert app.selected_stage_id == 2
+        assert tui_debugger.preview(2)
+
+
+@pytest.mark.asyncio
 async def test_background_navigation(tui_debugger: Debugger) -> None:
     tui_debugger.run(
         "SELECT origin FROM flights WHERE passengers > 150 ORDER BY origin", lazy=True

@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -29,6 +29,7 @@ class ReplayApp(App[None]):
     CSS_PATH = "app.tcss"
 
     BINDINGS = [
+        Binding("escape", "cancel_load", "Cancel", show=False),
         Binding("s", "focus_stages", "Stages"),
         Binding("f", "toggle_sidebar", "Sidebar"),
         Binding("1", "show_data", "Data", show=False),
@@ -53,6 +54,7 @@ class ReplayApp(App[None]):
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._job: Future[Callable[[], None]] | None = None
         self._pending: int | None = None
+        self._cancelling = False
         self._busy = ""
         self._debugger = debugger
         self._page_size = page_size
@@ -148,7 +150,8 @@ class ReplayApp(App[None]):
 
     def _start_job(self, label: str, work: Callable[[], Callable[[], None]]) -> None:
         """Serialize DuckDB work and apply its result on the UI thread."""
-        self._busy = label
+        self._cancelling = False
+        self._busy = label + "  |  Esc to cancel"
         self.query_one(MetricsView).disabled = True
         self._update_status()
         self._job = self._executor.submit(work)
@@ -159,6 +162,8 @@ class ReplayApp(App[None]):
         if job is None:
             return
         if not job.done():
+            if self._cancelling and self._debugger:
+                self._debugger.interrupt()
             self.set_timer(0.03, self._finish_job)
             return
         self._job = None
@@ -169,6 +174,11 @@ class ReplayApp(App[None]):
             stage_id, self._pending = self._pending, None
             self.select_stage(stage_id)
             return
+        if self._cancelling:
+            if self._selected_stage_id is not None:
+                self.query_one(StageNavigator).reveal(self._selected_stage_id)
+            self.notify("Cancelled")
+            return
         try:
             job.result()()
         except Exception as exc:
@@ -176,7 +186,23 @@ class ReplayApp(App[None]):
             if self._selected_stage_id is not None:
                 self.query_one(StageNavigator).reveal(self._selected_stage_id)
 
+    def action_cancel_load(self) -> None:
+        if self._job is None or self._debugger is None:
+            return
+        self._pending = None
+        self._cancelling = True
+        self._busy = "Cancelling"
+        self._update_status()
+        self._job.cancel()
+        self._debugger.interrupt()
+
     def on_unmount(self) -> None:
+        # Never close the connection underneath the worker.
+        if self._job and self._debugger:
+            self._job.cancel()
+            while not self._job.done():
+                self._debugger.interrupt()
+                wait([self._job], timeout=0.05)
         self._executor.shutdown(wait=True, cancel_futures=True)
 
     def _read_stage(self, debugger: Debugger, stage_id: int) -> Callable[[], None]:

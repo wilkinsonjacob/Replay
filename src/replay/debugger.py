@@ -81,6 +81,11 @@ class Debugger:
         """Return the latest successful execution result."""
         return self._result
 
+    def interrupt(self) -> None:
+        """Interrupt active DuckDB work without closing the debugger."""
+        self._ensure_open()
+        self._engine.interrupt()
+
     def close(self) -> None:
         """Release resources owned by debugger."""
         if self._closed:

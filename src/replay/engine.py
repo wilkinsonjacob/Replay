@@ -43,6 +43,10 @@ class Engine:
                 self._spill.cleanup()
             raise ValueError(f"Cannot initialize DuckDB: {exc}") from exc
 
+    def interrupt(self) -> None:
+        """Ask DuckDB to stop the active query from another thread."""
+        self._connection.interrupt()
+
     def close(self) -> None:
         try:
             self._connection.close()
