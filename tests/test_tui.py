@@ -1328,3 +1328,53 @@ async def test_script_navigation(tui_debugger: Debugger) -> None:
             await pilot.pause()
             assert nav.selected_stage_id == item.stage.id
         assert nav.stage_title(len(result.stages)).startswith("Order by origin")
+
+
+@pytest.mark.asyncio
+async def test_compact_inspector_navigation(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.press("4", "down", "f")
+        assert app.selected_stage_id == 2
+        assert not app.query_one("#sidebar").display
+        assert app.query_one(TabbedContent).active == "schema-tab"
+        assert "added" in str(app.query_one("#schema-summary", Static).content)
+        await pilot.press("s", "down")
+        assert "→" in str(app.query_one("#stage-title", Static).content)
+        await pilot.press("up")
+        assert app.query_one(StageNavigator).has_focus
+        assert app.query_one(StageNavigator).selected_stage_id == 2
+        assert (
+            app.query_one("#status-bar").region.bottom <= app.query_one(Footer).region.y
+        )
+        assert not app.query_one("#next-page", Button).display
+
+
+@pytest.mark.asyncio
+async def test_new_input_resets_comparisons(tui_debugger: Debugger) -> None:
+    tui_debugger.run("SELECT origin FROM flights; SELECT * FROM airports")
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        app.select_stage(3)
+        assert app.query_one(MetricsView).previous is None
+        assert "New query block" in str(app.query_one("#sql-summary", Static).content)
+        assert "added" not in str(app.query_one("#schema-summary", Static).content)
+        assert "→" not in str(app.query_one("#stage-title", Static).content)
+
+
+@pytest.mark.asyncio
+async def test_narrow_stage_picker(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test(size=(60, 18)) as pilot:
+        sidebar = app.query_one("#sidebar")
+        assert not sidebar.display
+        await pilot.press("s", "down", "enter")
+        assert app.selected_stage_id == 2
+        assert not sidebar.display
+        await pilot.press("s", "2")
+        assert not sidebar.display
+        assert app.query_one(TabbedContent).active == "sql-tab"
+        await pilot.resize_terminal(110, 30)
+        await pilot.pause()
+        assert sidebar.display
+        assert app.selected_stage_id == 2

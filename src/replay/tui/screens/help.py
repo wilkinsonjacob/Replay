@@ -1,6 +1,6 @@
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
@@ -18,7 +18,8 @@ class HelpScreen(ModalScreen[None]):
     }
     
     #help-dialog {
-        width: 48;
+        width: 56;
+        max-height: 95%;
         max-width: 95%;
         height: auto;
         padding: 1 2;
@@ -40,23 +41,24 @@ class HelpScreen(ModalScreen[None]):
     """
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="help-dialog"):
+        with VerticalScroll(id="help-dialog"):
             yield Static(
                 "Keyboard Shortcuts",
                 id="help-title",
             )
             yield Static(
                 "NAVIGATION\n"
-                "  ↑ / ↓     Navigate stages\n"
+                "  ↑ / ↓     Move in the stage list\n"
                 "  ← / →     Collapse / expand group\n"
-                "  s         Focus stage navigator\n"
+                "  s         Return to the stage list\n"
+                "  f         Hide / show the sidebar\n"
                 "  Tab       Cycle widget focus\n"
                 "\n"
                 "INSPECTOR\n"
-                "  1         Data\n"
-                "  2         SQL\n"
-                "  3         Metrics\n"
-                "  4         Schema\n"
+                "  1         Data rows at this stage\n"
+                "  2         SQL with changed lines highlighted\n"
+                "  3         Row changes, timing and diagnostics\n"
+                "  4         Added, removed and retyped columns\n"
                 "\n"
                 "PAGINATION\n"
                 "  p         Previous page\n"

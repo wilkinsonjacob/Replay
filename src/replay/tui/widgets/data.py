@@ -26,9 +26,9 @@ class DataView(Vertical):
     def compose(self) -> ComposeResult:
         yield DataTable(id="data-table", zebra_stripes=True, cursor_type="row")
         with Horizontal(id="pagination"):
-            yield Button("Previous", id="previous-page", disabled=True)
+            yield Button("p ‹ Prev", id="previous-page", disabled=True, compact=True)
             yield Static("No data", id="page-label")
-            yield Button("Next", id="next-page", disabled=True)
+            yield Button("Next › n", id="next-page", disabled=True, compact=True)
 
     def load(self, page: DataPage) -> None:
         self._page = page
@@ -55,20 +55,23 @@ class DataView(Vertical):
         previous = self.query_one("#previous-page", Button)
         next_button = self.query_one("#next-page", Button)
         page = self._page
+        previous.display = next_button.display = bool(page and page.total_pages > 1)
         if page is None:
             label.update("No data")
             previous.disabled = True
             next_button.disabled = True
             return
         if page.total_rows == 0:
-            label.update("0 rows")
+            label.update("0 rows · No records at this stage")
+        elif page.total_pages == 1:
+            label.update(f"1 page · {page.total_rows:,} rows")
         else:
             start = page.offset + 1
             end = page.offset + len(page.rows)
-            label.update(
-                f"Page {page.page:,} / {page.total_pages:,} · "
-                f"{start:,}–{end:,} of {page.total_rows:,} rows"
-            )
+            text = f"Page {page.page:,} / {page.total_pages:,}"
+            if self.size.width >= 58:
+                text += f" · {start:,}–{end:,} of {page.total_rows:,}"
+            label.update(text)
         previous.disabled = not page.has_previous
         next_button.disabled = not page.has_next
 

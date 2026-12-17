@@ -52,6 +52,16 @@ class MetricsView(VerticalScroll):
         self.current = current
         self.previous = None if current.stage.starts_branch else previous
         self._debugger = debugger
+        details = self.query_one("#metrics-details", Button)
+        details.label = {
+            Operation.JOIN: "Matches",
+            Operation.FILTER: "Filters",
+            Operation.AGGREGATE: "Groups",
+        }.get(current.stage.operation, "Size")
+        details.tooltip = "Calculate stage diagnostics and output size"
+        self.query_one(
+            "#metrics-columns", Button
+        ).tooltip = "Profile values and missing data in each column"
         self._show("overview")
 
     def clear(self) -> None:
@@ -75,16 +85,22 @@ class MetricsView(VerticalScroll):
             report.extend(
                 [
                     ("Input rows", f"{before:,}"),
-                    ("Net added / removed", f"{max(delta, 0):,} / {max(-delta, 0):,}"),
+                    ("Output rows", f"{rows:,}"),
                     (
-                        "Row change",
+                        "Net row change",
                         f"{delta:+,} ({delta / before:+.2%})"
                         if before
                         else f"{delta:+,}",
                     ),
                     (
                         "Retention"
-                        if current.stage.operation == Operation.FILTER
+                        if current.stage.operation
+                        in (
+                            Operation.FILTER,
+                            Operation.QUALIFY,
+                            Operation.HAVING,
+                            Operation.DISTINCT,
+                        )
                         else "Output / input",
                         percent(rows, before),
                     ),
@@ -101,18 +117,19 @@ class MetricsView(VerticalScroll):
                 None,
             )
             if baseline is not None:
-                report.append(("Output / scan", percent(rows, baseline)))
+                report.append(("Output / branch start", percent(rows, baseline)))
+        else:
+            report.append(("Output rows", f"{rows:,}"))
         elapsed = sum(
             s.execution_time_ms for s in stages if s.stage.id <= current.stage.id
         )
         report.extend(
             [
-                ("Output rows", f"{rows:,}"),
                 ("Output columns", f"{len(current.columns):,}"),
                 ("Output table", current.stage.output_table),
                 ("", "PERFORMANCE"),
                 ("Stage query", f"{ms:,.3f} ms"),
-                ("Elapsed stage sum", f"{elapsed:,.3f} ms"),
+                ("Time through stage", f"{elapsed:,.3f} ms"),
                 ("Pipeline share", percent(ms, total)),
                 ("Output rows/sec", f"{rows * 1000 / ms:,.0f}" if ms else "N/A"),
             ]
@@ -158,7 +175,9 @@ class MetricsView(VerticalScroll):
                 content.append(f"{label:<22}", style="dim")
                 content.append(f"{value}\n", style="bold")
             else:
-                content.append(f"\n{value}\n", style="bold cyan")
+                content.append(
+                    ("\n" if content else "") + f"{value}\n", style="bold cyan"
+                )
         if mode in ("pipeline", "overview"):
             content.append(
                 "\nTimes include repeated work in cumulative queries. Extraction and verification are excluded.",

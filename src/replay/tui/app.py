@@ -2,10 +2,12 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.events import Resize
 from textual.widgets import Footer, Header, OptionList, Static, TabbedContent, TabPane
 
 from replay.debugger import Debugger
 from replay.exceptions import ReplayError
+from replay.models import Operation
 from replay.tui.screens import HelpScreen
 from replay.tui.widgets import (
     DataView,
@@ -25,14 +27,15 @@ class ReplayApp(App[None]):
 
     BINDINGS = [
         Binding("s", "focus_stages", "Stages"),
-        Binding("1", "show_data", "Data"),
-        Binding("2", "show_sql", "SQL"),
-        Binding("3", "show_metrics", "Metrics"),
-        Binding("4", "show_schema", "Schema"),
-        Binding("p", "previous_page", "Prev"),
-        Binding("n", "next_page", "Next"),
-        Binding("q", "quit", "Quit"),
+        Binding("f", "toggle_sidebar", "Sidebar"),
+        Binding("1", "show_data", "Data", show=False),
+        Binding("2", "show_sql", "SQL", show=False),
+        Binding("3", "show_metrics", "Metrics", show=False),
+        Binding("4", "show_schema", "Schema", show=False),
+        Binding("p", "previous_page", "Previous page", show=False),
+        Binding("n", "next_page", "Next page", show=False),
         Binding("?", "show_help", "Help"),
+        Binding("q", "quit", "Quit"),
     ]
 
     def __init__(
@@ -69,20 +72,30 @@ class ReplayApp(App[None]):
             with Vertical(id="main"):
                 yield Static("No stage selected", id="stage-title")
                 with TabbedContent(id="inspector"):
-                    with TabPane("Data", id="data-tab"):
+                    with TabPane("1 Data", id="data-tab"):
                         yield DataView(id="data-view")
-                    with TabPane("SQL", id="sql-tab"):
+                    with TabPane("2 SQL", id="sql-tab"):
                         yield SQLView(id="sql-view")
-                    with TabPane("Metrics", id="metrics-tab"):
+                    with TabPane("3 Metrics", id="metrics-tab"):
                         yield MetricsView(id="metrics-view")
-                    with TabPane("Schema", id="schema-tab"):
+                    with TabPane("4 Schema", id="schema-tab"):
                         yield SchemaView(id="schema-view")
         yield Static("No execution loaded", id="status-bar")
-        yield Footer()
+        yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
         self.load_execution()
         self.query_one(StageNavigator).focus()
+
+    def on_resize(self, event: Resize) -> None:
+        if not self.query("#status-bar"):
+            return
+        self.screen.set_class(event.size.width < 96, "compact")
+        narrow = event.size.width < 68
+        if self.screen.has_class("narrow") != narrow:
+            self.screen.set_class(narrow, "narrow")
+            self.query_one("#sidebar").display = not narrow
+        self._update_status()
 
     def load_execution(self) -> None:
         """Load the debugger's most recent execution."""
@@ -117,28 +130,45 @@ class ReplayApp(App[None]):
             for index, stage in enumerate(result.stages)
             if stage.stage.id == stage_id
         )
-        previous = result.stages[stage_index - 1] if stage_index > 0 else None
+        previous = (
+            result.stages[stage_index - 1]
+            if stage_index and not current.stage.starts_branch
+            else None
+        )
         page = debugger.page(
             stage_id,
             page=1,
             page_size=self._page_size,
         )
         schema = debugger.schema(stage_id)
+        previous_schema = debugger.schema(previous.stage.id) if previous else None
         self._selected_stage_id = stage_id
         navigator = self.query_one(StageNavigator)
         navigator.reveal(stage_id)
 
+        self.query_one("#sidebar-title", Static).update(
+            f"Pipeline   {stage_id:02d} / {len(result.stages):02d}"
+        )
+        self.sub_title = current.stage.scope or self.SUB_TITLE or ""
         title = Text()
-
-        title.append(f"{stage_id:02d}", style="bold cyan")
-        title.append(" · ", style="dim")
-        if current.stage.cte_name:
-            title.append(current.stage.cte_name + "  /  ", style="cyan")
+        title.append(f"Stage {stage_id:02d}  ", style="bold cyan")
         title.append(navigator.stage_title(stage_id), style="bold")
-        title.append(" · ", style="dim")
-        title.append(f"{current.row_count:,} rows")
-        title.append(" · ", style="dim")
-        title.append(f"{len(current.columns):,} columns")
+        title.append("\n")
+        if previous and previous.row_count != current.row_count:
+            title.append(f"{previous.row_count:,} → ", style="dim")
+        title.append(f"{current.row_count:,} rows", style="bold")
+        delta = current.row_count - previous.row_count if previous else 0
+        if delta:
+            title.append(
+                f"  ({delta:+,})", style="bold yellow" if delta < 0 else "bold green"
+            )
+        title.append(f"  ·  {len(current.columns):,} columns")
+        if (
+            previous
+            and not delta
+            and (column_change := len(current.columns) - len(previous.columns))
+        ):
+            title.append(f"  ({column_change:+,})", style="cyan")
 
         self.query_one("#stage-title", Static).update(title)
         self.query_one(DataView).load(page)
@@ -146,7 +176,7 @@ class ReplayApp(App[None]):
             current.stage, previous.stage if previous else None
         )
         self.query_one(MetricsView).load(current, previous, debugger=debugger)
-        self.query_one(SchemaView).load(schema)
+        self.query_one(SchemaView).load(schema, previous_schema)
         self._update_status()
 
     def load_page(self, page: int) -> None:
@@ -199,6 +229,8 @@ class ReplayApp(App[None]):
     def _clear_inspector(self) -> None:
         """Reset the inspector to its empty state."""
         self._selected_stage_id = None
+        self.sub_title = self.SUB_TITLE or ""
+        self.query_one("#sidebar-title", Static).update("Pipeline")
         self.query_one("#stage-title", Static).update("No stage selected")
         self.query_one(DataView).clear()
         self.query_one(SQLView).clear()
@@ -231,13 +263,68 @@ class ReplayApp(App[None]):
             case None:
                 content.append("Not verified", style="yellow")
 
+        current = self.query_one(MetricsView).current
+        guidance = {
+            Operation.JOIN: "3 Metrics → Matches for unmatched rows",
+            Operation.FILTER: "3 Metrics → Filters for rows removed",
+            Operation.AGGREGATE: "3 Metrics → Groups for group sizes",
+            Operation.PROJECT: "4 Schema for changed columns",
+            Operation.WINDOW: "2 SQL for window calculations",
+            Operation.QUALIFY: "2 SQL for the window filter",
+            Operation.HAVING: "2 SQL for the group filter",
+            Operation.UNION: "2 SQL to compare union inputs",
+        }
+        hints = {
+            "data-tab": guidance.get(
+                current.stage.operation, "↑ ↓  Move through stages"
+            )
+            if current
+            else "",
+            "sql-tab": "Green lines show changes",
+            "metrics-tab": "Choose a report above",
+            "schema-tab": "Compare column names and types",
+        }
+        hint = hints.get(self._active_tab, "")
+        if not self.query_one("#sidebar").display:
+            hint = "f  Show pipeline"
+        elif self.screen.has_class("narrow"):
+            hint = "Enter  View stage"
+        if len(content) + len(hint) + 6 <= self.size.width:
+            content.append("    " + hint, style="dim")
         status.update(content)
+
+    def on_tabbed_content_tab_activated(self) -> None:
+        self._update_status()
 
     def _show_tab(self, tab_id: str) -> None:
         self.query_one("#inspector", TabbedContent).active = tab_id
+        if self.screen.has_class("narrow") and self.query_one("#sidebar").display:
+            self.action_toggle_sidebar()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if (
+            self.screen.has_class("narrow")
+            and isinstance(event.option_list, StageNavigator)
+            and event.option_id
+            and event.option_id.isdecimal()
+        ):
+            self.action_toggle_sidebar()
 
     def action_focus_stages(self) -> None:
+        self.query_one("#sidebar").display = True
         self.query_one(StageNavigator).focus()
+        self._update_status()
+
+    def action_toggle_sidebar(self) -> None:
+        sidebar = self.query_one("#sidebar")
+        if sidebar.display:
+            sidebar.display = False
+            self.query_one(f"#{self._active_tab}").query_one(
+                "DataTable, SQLView, MetricsView"
+            ).focus()
+            self._update_status()
+        else:
+            self.action_focus_stages()
 
     def action_show_data(self) -> None:
         self._show_tab("data-tab")

@@ -12,7 +12,7 @@ def describe_stage(stage: Stage) -> str:
     query = sqlglot.parse_one(stage.sql, read="duckdb")
     if stage.operation == Operation.ORDER:
         keys = query.args["order"].expressions
-        return "Order by " + ", ".join(str(k) for k in keys)
+        return "Order by " + ", ".join(str(k.sql(dialect="duckdb")) for k in keys)
     if stage.operation == Operation.WINDOW:
         functions = dict.fromkeys(
             str(w.this.sql_name())
@@ -89,8 +89,13 @@ class StageNavigator(OptionList):
         self._groups: dict[str, list[StageResult]] = {}
         self._membership: dict[str, str] = {}
         self._closed_groups: set[str] = set()
+        self._deltas: dict[int, int] = {}
+        last = 0
         for result in stages:
             stage = result.stage
+            if not stage.starts_branch:
+                self._deltas[stage.id] = result.row_count - last
+            last = result.row_count
             group = stage.scope or (
                 f"CTE: {stage.cte_name}" if stage.cte_name else "Main Query"
             )
@@ -109,18 +114,36 @@ class StageNavigator(OptionList):
             if len(self._groups) > 1:
                 closed = group in self._closed_groups
                 marker = "▶ " if closed else "▼ "
+                # Keep the innermost name visible even in a narrow sidebar.
+                parts = group.split(" / ")
+                caption = (
+                    group
+                    if len(parts) == 1
+                    else "  " * min(len(parts) - 1, 2) + parts[-1]
+                )
                 self.add_option(
-                    Option(Text(marker + group, style="bold cyan"), id=group)
+                    Option(Text(marker + caption, style="bold cyan"), id=group)
                 )
                 if closed:
                     continue
             for result in results:
                 stage = result.stage
-                label = Text(f"{stage.id:02d} ", style="bold cyan")
-                title = Text(self.stage_title(stage.id), style="bold")
-                title.truncate(26, overflow="ellipsis")
-                label.append_text(title)
+                label = Text(no_wrap=True, overflow="ellipsis")
+                label.append(f"{stage.id:02d} ", style="bold cyan")
+                label.append(self.stage_title(stage.id), style="bold")
+                delta = self._deltas.get(stage.id)
                 label.append(f"\n   {result.row_count:,} rows", style="dim")
+                if delta:
+                    before = result.row_count - delta
+                    change = f"{delta:+,}"
+                    if before:
+                        amount = f"{abs(delta) / before:.0%}"
+                        if amount == "0%":
+                            amount = "<1%"
+                        elif amount == "100%" and result.row_count and delta < 0:
+                            amount = ">99%"
+                        change = ("↑" if delta > 0 else "↓") + amount
+                    label.append(f" {change}", style="yellow" if delta < 0 else "green")
                 self.add_option(Option(label, id=str(stage.id)))
 
     def reveal(self, stage_id: int) -> None:
