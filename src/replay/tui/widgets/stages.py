@@ -76,6 +76,14 @@ def describe_stage(stage: Stage) -> str:
     return f"{action} {table.name}{alias}"
 
 
+def compact_count(count: int) -> str:
+    for factor, suffix in ((10**9, "B"), (10**6, "M"), (1000, "K")):
+        if count >= factor * 0.9995:
+            value = count / factor
+            return f"{value:.0f}{suffix}" if value >= 100 else f"{value:.3g}{suffix}"
+    return str(count)
+
+
 class StageNavigator(OptionList):
     """Navigable stages grouped by the SELECT that produced them."""
 
@@ -84,12 +92,16 @@ class StageNavigator(OptionList):
         Binding("right", "fold(False)", show=False),
         Binding("home", "boundary(False)", show=False),
         Binding("end", "boundary(True)", show=False),
+        Binding("z", "fold_all(True)", show=False),
+        Binding("x", "fold_all(False)", show=False),
     ]
 
     def load(
         self, stages: tuple[StageResult, ...], plan: tuple[Stage, ...] = ()
     ) -> None:
         plan = plan or tuple(r.stage for r in stages)
+        self._loading_id: int | None = None
+        self._plan = {stage.id: stage for stage in plan}
         self._titles = {stage.id: describe_stage(stage) for stage in plan}
         self._groups: dict[str, list[Stage]] = {}
         self._membership: dict[str, str] = {}
@@ -113,6 +125,50 @@ class StageNavigator(OptionList):
     def stage_title(self, stage_id: int) -> str:
         return self._titles[stage_id]
 
+    def _label(self, stage: Stage) -> Text:
+        color = {
+            Operation.JOIN: "magenta",
+            Operation.FILTER: "yellow",
+            Operation.AGGREGATE: "green",
+            Operation.WINDOW: "blue",
+            Operation.SCAN: "cyan",
+        }.get(stage.operation, "bold")
+        label = Text(f"{stage.id:02d} ", style="bold")
+        label.append(self.stage_title(stage.id), style=color)
+        result = self._loaded.get(stage.id)
+        status, style = "On demand", "dim"
+        if self._loading_id == stage.id:
+            status, style = "Loading…", "yellow"
+        elif result:
+            status = compact_count(result.row_count)
+            previous = self._loaded.get(stage.id - 1)
+            if (
+                previous
+                and not stage.starts_branch
+                and result.row_count != previous.row_count
+            ):
+                growth = result.row_count > previous.row_count
+                status += "↑" if growth else "↓"
+                style = "green" if growth else "yellow"
+        label.truncate(
+            max(6, self.size.width - 4 - len(status)), overflow="ellipsis", pad=True
+        )
+        label.append(" " + status, style=style)
+        return label
+
+    def on_resize(self) -> None:
+        for option in self.options:
+            if option.id and option.id.isdecimal():
+                self.replace_option_prompt(
+                    option.id, self._label(self._plan[int(option.id)])
+                )
+
+    def mark_loading(self, stage_id: int | None) -> None:
+        old, self._loading_id = self._loading_id, stage_id
+        for key in (old, stage_id):
+            if key and self._membership[str(key)] not in self._closed_groups:
+                self.replace_option_prompt(str(key), self._label(self._plan[key]))
+
     def _rebuild(self) -> None:
         self.clear_options()
         for group, results in self._groups.items():
@@ -127,38 +183,15 @@ class StageNavigator(OptionList):
                     else "  " * min(len(parts) - 1, 2) + parts[-1]
                 )
                 self.add_option(
-                    Option(Text(marker + caption, style="bold cyan"), id=group)
+                    Option(
+                        Text(f"{marker}{caption} ({len(results)})", style="bold cyan"),
+                        id=group,
+                    )
                 )
                 if closed:
                     continue
             for stage in results:
-                label = Text(no_wrap=True, overflow="ellipsis")
-                label.append(f"{stage.id:02d} ", style="bold cyan")
-                label.append(self.stage_title(stage.id), style="bold")
-                result = self._loaded.get(stage.id)
-                if result is None:
-                    label.append("\n   On demand", style="dim")
-                    self.add_option(Option(label, id=str(stage.id)))
-                    continue
-                previous = self._loaded.get(stage.id - 1)
-                delta = (
-                    result.row_count - previous.row_count
-                    if previous and not stage.starts_branch
-                    else None
-                )
-                label.append(f"\n   {result.row_count:,} rows", style="dim")
-                if delta:
-                    before = result.row_count - delta
-                    change = f"{delta:+,}"
-                    if before:
-                        amount = f"{abs(delta) / before:.0%}"
-                        if amount == "0%":
-                            amount = "<1%"
-                        elif amount == "100%" and result.row_count and delta < 0:
-                            amount = ">99%"
-                        change = ("↑" if delta > 0 else "↓") + amount
-                    label.append(f" {change}", style="yellow" if delta < 0 else "green")
-                self.add_option(Option(label, id=str(stage.id)))
+                self.add_option(Option(self._label(stage), id=str(stage.id)))
 
     def reveal(self, stage_id: int) -> None:
         group = self._membership[str(stage_id)]
@@ -170,6 +203,18 @@ class StageNavigator(OptionList):
     def action_boundary(self, last: bool) -> None:
         if self._titles:
             self.reveal(max(self._titles) if last else min(self._titles))
+
+    def action_fold_all(self, closed: bool) -> None:
+        if self.highlighted is None or len(self._groups) < 2:
+            return
+        key = self.get_option_at_index(self.highlighted).id
+        if not key:
+            return
+        self._closed_groups = set(self._groups) if closed else set()
+        self._rebuild()
+        self.highlighted = self.get_option_index(
+            self._membership.get(key, key) if closed else key
+        )
 
     def action_fold(self, closed: bool) -> None:
         if self.highlighted is None or len(self._groups) < 2:

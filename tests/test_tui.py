@@ -1400,6 +1400,8 @@ async def test_background_navigation(tui_debugger: Debugger) -> None:
                 assert app.selected_stage_id == 1
                 await pilot.pause(0.3)
                 assert popup.display
+                nav = app.query_one(StageNavigator)
+                assert "Loading" in str(nav.get_option("2").prompt)
                 assert app.query_one(StageNavigator).selected_stage_id == 2
                 assert app.query_one(TabbedContent).active == "sql-tab"
                 app.select_stage(3)
@@ -1449,6 +1451,13 @@ async def test_cte_groups_and_stage_selection(tui_debugger: Debugger) -> None:
         assert nav.stage_title(3) == "Read CTE busy"
         assert nav.stage_title(4) == "Group by origin"
         assert nav.stage_title(6) == "Select 1 column"
+        assert "\n" not in str(nav.get_option("2").prompt)
+        assert "↓" in str(nav.get_option("2").prompt)
+        await pilot.press("z")
+        assert nav.option_count == 3
+        await pilot.press("x")
+        assert nav.option_count == 9
+        nav.reveal(1)
         await pilot.press("left")
         assert nav.option_count == 7
         assert app.selected_stage_id == 1

@@ -56,6 +56,7 @@ class HelpScreen(ModalScreen[None]):
                 "  Enter     Focus the inspector from a stage\n"
                 "  Esc       Cancel loading or return to stages\n"
                 "  ← / →     Collapse / expand group\n"
+                "  z / x     Collapse / expand all groups\n"
                 "  s         Return to the stage list\n"
                 "  f         Hide / show the sidebar\n"
                 "  Tab       Cycle widget focus\n"

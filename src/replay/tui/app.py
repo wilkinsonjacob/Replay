@@ -197,6 +197,7 @@ class ReplayApp(App[None]):
             and self._selected_stage_id is not None
         ):
             self._loading_stage = stage_id
+            navigator.mark_loading(stage_id)
             self._start_job(
                 f"Loading stage {stage_id:02d}",
                 lambda: self._read_stage(debugger, stage_id),
@@ -244,6 +245,8 @@ class ReplayApp(App[None]):
             self.set_timer(0.03, self._finish_job)
             return
         stage_load = self._loading_stage is not None
+        if stage_load:
+            self.query_one(StageNavigator).mark_loading(None)
         self._loading_stage = None
         self._job = None
         self.query_one("#stage-loading").display = False
