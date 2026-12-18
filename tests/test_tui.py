@@ -307,7 +307,8 @@ async def test_app_default_stage_sql(
 ) -> None:
     app = ReplayApp(tui_debugger)
 
-    async with app.run_test():
+    async with app.run_test() as pilot:
+        await pilot.press("2")
         view = app.query_one(SQLView)
 
         assert view.sql == (tui_debugger.get_stage(1).stage.sql)
@@ -319,7 +320,8 @@ async def test_app_default_stage_metrics(
 ) -> None:
     app = ReplayApp(tui_debugger)
 
-    async with app.run_test():
+    async with app.run_test() as pilot:
+        await pilot.press("3")
         view = app.query_one(MetricsView)
 
         assert view.current == (tui_debugger.get_stage(1))
@@ -333,7 +335,8 @@ async def test_app_default_stage_schema(
 ) -> None:
     app = ReplayApp(tui_debugger)
 
-    async with app.run_test():
+    async with app.run_test() as pilot:
+        await pilot.press("4")
         view = app.query_one(SchemaView)
 
         assert view.schema == (tui_debugger.schema(1))
@@ -361,12 +364,16 @@ async def test_app_select_stage(
 
         assert app.query_one(DataView).current_page == (tui_debugger.page(stage_id))
 
+        assert not app.query_one(SQLView).sql
+        await pilot.press("2")
         assert app.query_one(SQLView).sql == (
             tui_debugger.get_stage(stage_id).stage.sql
         )
 
+        await pilot.press("3")
         assert app.query_one(MetricsView).current == (tui_debugger.get_stage(stage_id))
 
+        await pilot.press("4")
         assert app.query_one(SchemaView).schema == (tui_debugger.schema(stage_id))
 
 
@@ -376,9 +383,10 @@ async def test_app_stage_metrics_comparison(
 ) -> None:
     app = ReplayApp(tui_debugger)
 
-    async with app.run_test():
+    async with app.run_test() as pilot:
         app.select_stage(2)
 
+        await pilot.press("3")
         view = app.query_one(MetricsView)
 
         assert view.row_delta == 2
@@ -394,9 +402,10 @@ async def test_app_filter_metrics_comparison(
 ) -> None:
     app = ReplayApp(tui_debugger)
 
-    async with app.run_test():
+    async with app.run_test() as pilot:
         app.select_stage(3)
 
+        await pilot.press("3")
         view = app.query_one(MetricsView)
 
         assert view.row_delta == -4
@@ -1453,10 +1462,13 @@ async def test_compact_inspector_navigation(tui_debugger: Debugger) -> None:
 async def test_new_input_resets_comparisons(tui_debugger: Debugger) -> None:
     tui_debugger.run("SELECT origin FROM flights; SELECT * FROM airports")
     app = ReplayApp(tui_debugger)
-    async with app.run_test():
+    async with app.run_test() as pilot:
         app.select_stage(3)
+        await pilot.press("3")
         assert app.query_one(MetricsView).previous is None
+        await pilot.press("2")
         assert "New query block" in str(app.query_one("#sql-summary", Static).content)
+        await pilot.press("4")
         assert "added" not in str(app.query_one("#schema-summary", Static).content)
         assert "→" not in str(app.query_one("#stage-title", Static).content)
 

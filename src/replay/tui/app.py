@@ -61,6 +61,8 @@ class ReplayApp(App[None]):
         self._debugger = debugger
         self._page_size = page_size
         self._selected_stage_id: int | None = None
+        self._operation: Operation | None = None
+        self._tab_loaders: dict[str, Callable[[], None]] = {}
 
     @property
     def page_size(self) -> int:
@@ -298,12 +300,20 @@ class ReplayApp(App[None]):
                 title.append(f"  ({column_change:+,})", style="cyan")
 
             self.query_one("#stage-title", Static).update(title)
-            self.query_one(DataView).load(page)
-            self.query_one(SQLView).load(
-                current.stage, previous.stage if previous else None
-            )
-            self.query_one(MetricsView).load(current, previous, debugger=debugger)
-            self.query_one(SchemaView).load(schema, previous_schema)
+            self._operation = current.stage.operation
+            self._tab_loaders = {
+                "data-tab": lambda: self.query_one(DataView).load(page),
+                "sql-tab": lambda: self.query_one(SQLView).load(
+                    current.stage, previous.stage if previous else None
+                ),
+                "metrics-tab": lambda: self.query_one(MetricsView).load(
+                    current, previous, debugger=debugger
+                ),
+                "schema-tab": lambda: self.query_one(SchemaView).load(
+                    schema, previous_schema
+                ),
+            }
+            self._load_active_tab()
             self._update_status()
 
         return display
@@ -364,6 +374,8 @@ class ReplayApp(App[None]):
     def _clear_inspector(self) -> None:
         """Reset the inspector to its empty state."""
         self._selected_stage_id = None
+        self._operation = None
+        self._tab_loaders.clear()
         self.sub_title = self.SUB_TITLE or ""
         self.query_one("#sidebar-title", Static).update("Pipeline")
         self.query_one("#stage-title", Static).update("No stage selected")
@@ -404,7 +416,6 @@ class ReplayApp(App[None]):
             case None:
                 content.append("Not verified", style="yellow")
 
-        current = self.query_one(MetricsView).current
         guidance = {
             Operation.JOIN: "3 Metrics → Matches for unmatched rows",
             Operation.FILTER: "3 Metrics → Filters for rows removed",
@@ -417,9 +428,9 @@ class ReplayApp(App[None]):
         }
         hints = {
             "data-tab": guidance.get(
-                current.stage.operation, "↑ ↓  Move through stages"
+                self._operation, "↑ ↓  Move through stages"
             )
-            if current
+            if self._operation
             else "",
             "sql-tab": "Green lines show changes",
             "metrics-tab": "Choose a report above",
@@ -434,7 +445,12 @@ class ReplayApp(App[None]):
             content.append("    " + hint, style="dim")
         status.update(content)
 
+    def _load_active_tab(self) -> None:
+        if load := self._tab_loaders.pop(self._active_tab, None):
+            load()
+
     def on_tabbed_content_tab_activated(self) -> None:
+        self._load_active_tab()
         self._update_status()
 
     def _show_tab(self, tab_id: str) -> None:
