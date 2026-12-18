@@ -1821,12 +1821,14 @@ async def test_cell_actions_and_columns(tui_debugger: Debugger) -> None:
         await pilot.press("space")
         assert "ATL" in str(app.screen.query_one("#detail-value", Static).content)
         await pilot.press("escape", "enter")
+        await pilot.pause()
         menu = app.screen.query_one(OptionList)
         menu.highlighted = menu.get_option_index("keep")
         await pilot.press("enter")
         await pilot.pause(0.2)
         assert view.current_page and view.current_page.total_rows == 2
         await pilot.click("#data-table", offset=(13, 0))
+        await pilot.pause()
         menu = app.screen.query_one(OptionList)
         menu.highlighted = menu.get_option_index("pin")
         await pilot.press("enter")
@@ -1873,10 +1875,19 @@ async def test_explore_menu_does_not_jump_from_bottom(
         await pilot.press("enter")
         table.move_cursor(row=table.row_count - 1, column=0)
         await pilot.press("enter")
+        await pilot.pause()
         panel = app.screen.query_one("#data-menu-panel")
         first = panel.styles.offset
         assert panel.styles.visibility == "visible"
         assert (first.x.value, first.y.value) != (0, 0)
+        # Full inner box: title + options + hint fit inside the bordered panel.
+        title = panel.query_one(".dialog-title", Static)
+        options = panel.query_one(OptionList)
+        hint = panel.query_one(".dialog-hint", Static)
+        assert (
+            title.outer_size.height + options.outer_size.height + hint.outer_size.height
+            <= panel.size.height
+        )
         await pilot.pause()
         assert panel.styles.offset == first
         await pilot.press("escape")

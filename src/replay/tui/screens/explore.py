@@ -21,11 +21,11 @@ class DataMenu(ModalScreen[str | None]):
     DataMenu #data-menu-panel {
         width: 40;
         height: auto;
-        max-height: 28;
+        max-height: 100%;
         padding: 0 1;
         border: round $primary;
         background: $surface;
-        /* Hidden until on_mount places it — avoids a top-left flash. */
+        /* Hidden until placed — avoids a top-left flash. */
         visibility: hidden;
     }
     DataMenu .dialog-title {
@@ -61,24 +61,26 @@ class DataMenu(ModalScreen[str | None]):
             yield Static("↑↓ Select   Enter Apply   Esc Cancel", classes="dialog-hint")
 
     def _menu_height(self) -> int:
-        # Title + one row per action + hint + border — matches the laid-out size
-        # closely enough that we can place once with no second-pass jump.
+        # Title lines + one row per action + OptionList/hint chrome + round
+        # border. max-height is border-box, so leave slack or the bottom edge
+        # clips.
         title_lines = self.heading.count("\n") + 1
-        return title_lines + len(self.actions) + 3
+        return title_lines + len(self.actions) + 7
 
     def on_mount(self) -> None:
         panel = self.query_one("#data-menu-panel")
         if self.anchor is None:
             panel.styles.visibility = "visible"
             return
-        height = max(8, min(self._menu_height(), self.size.height - 1, 28))
+        height = max(8, min(self._menu_height(), self.size.height))
         panel.styles.max_height = height
         self._place(width=40, height=height)
         panel.styles.visibility = "visible"
 
-    def _place(self, *, width: int = 40, height: int) -> None:
+    def _place(self, *, width: int, height: int) -> None:
         if self.anchor is None:
             return
+        panel = self.query_one("#data-menu-panel")
         screen_w, screen_h = max(self.size.width, 1), max(self.size.height, 1)
         width = min(width, screen_w)
         height = min(height, screen_h)
@@ -91,7 +93,7 @@ class DataMenu(ModalScreen[str | None]):
             y = self.anchor.y - height
         x = min(max(x, 0), screen_w - width)
         y = min(max(y, 0), screen_h - height)
-        self.query_one("#data-menu-panel").styles.offset = (x, y)
+        panel.styles.offset = (x, y)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option_id)
