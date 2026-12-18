@@ -147,6 +147,11 @@ TabPane {
     align: center middle;
 }
 
+/* Keep the Data grid visible behind the filter popup. */
+FilterScreen {
+    background: transparent;
+}
+
 DataMenu {
     align: left top;
     background: transparent;
