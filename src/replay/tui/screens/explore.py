@@ -12,6 +12,31 @@ from replay.exploration import Filter
 
 class DataMenu(ModalScreen[str | None]):
     BINDINGS = [("escape", "dismiss", "Cancel")]
+    # Avoid .data-dialog's center alignment — offset is absolute from the top-left.
+    DEFAULT_CSS = """
+    DataMenu {
+        align: left top;
+        background: transparent;
+    }
+    DataMenu #data-menu-panel {
+        width: 40;
+        height: auto;
+        max-height: 28;
+        padding: 0 1;
+        border: round $primary;
+        background: $surface;
+    }
+    DataMenu .dialog-title {
+        text-style: bold;
+        color: $accent;
+        padding: 0 1;
+        max-height: 3;
+    }
+    DataMenu .dialog-hint {
+        color: $text-muted;
+        padding: 0 1;
+    }
+    """
 
     def __init__(
         self,
@@ -20,7 +45,7 @@ class DataMenu(ModalScreen[str | None]):
         *,
         anchor: Offset | None = None,
     ) -> None:
-        super().__init__(classes="data-dialog")
+        super().__init__()
         self.heading = title
         self.actions = actions
         self.anchor = anchor
@@ -36,20 +61,21 @@ class DataMenu(ModalScreen[str | None]):
     def on_mount(self) -> None:
         if self.anchor is None:
             return
-        # Shrink before the first layout so short terminals keep every option
-        # reachable instead of drawing the panel off-screen.
-        self.query_one("#data-menu-panel").styles.max_height = max(
-            8, self.size.height - 1
-        )
+        panel = self.query_one("#data-menu-panel")
+        # Cap height and place immediately with the fixed CSS width so the first
+        # paint is already near the cell (no center → offset teleport).
+        panel.styles.max_height = max(8, self.size.height - 1)
+        self._place(width=40, height=min(28, max(self.size.height - 1, 8)))
         self.call_after_refresh(self._place)
 
-    def _place(self) -> None:
+    def _place(self, width: int | None = None, height: int | None = None) -> None:
         if self.anchor is None:
             return
         panel = self.query_one("#data-menu-panel")
         screen_w, screen_h = max(self.size.width, 1), max(self.size.height, 1)
-        width = min(max(panel.outer_size.width, 1), screen_w)
-        height = min(max(panel.outer_size.height, 1), screen_h)
+        width = min(width or max(panel.outer_size.width, 40), screen_w)
+        height = min(height or max(panel.outer_size.height, 1), screen_h)
+        panel.styles.max_height = height
         x = self.anchor.x
         y = self.anchor.y
         # Prefer opening beside the cell; flip left/up when near the edges.
