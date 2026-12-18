@@ -82,6 +82,8 @@ class StageNavigator(OptionList):
     BINDINGS = [
         Binding("left", "fold(True)", show=False),
         Binding("right", "fold(False)", show=False),
+        Binding("home", "boundary(False)", show=False),
+        Binding("end", "boundary(True)", show=False),
     ]
 
     def load(
@@ -164,6 +166,10 @@ class StageNavigator(OptionList):
             self._closed_groups.remove(group)
             self._rebuild()
         self.highlighted = self.get_option_index(str(stage_id))
+
+    def action_boundary(self, last: bool) -> None:
+        if self._titles:
+            self.reveal(max(self._titles) if last else min(self._titles))
 
     def action_fold(self, closed: bool) -> None:
         if self.highlighted is None or len(self._groups) < 2:

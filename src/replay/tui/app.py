@@ -33,6 +33,8 @@ class ReplayApp(App[None]):
     BINDINGS = [
         Binding("escape", "cancel_load", "Cancel", show=False),
         Binding("s", "focus_stages", "Stages"),
+        Binding("left_square_bracket", "step(-1)", "Previous stage", show=False),
+        Binding("right_square_bracket", "step(1)", "Next stage", show=False),
         Binding("f", "toggle_sidebar", "Sidebar"),
         Binding("1", "show_data", "Data", show=False),
         Binding("2", "show_sql", "SQL", show=False),
@@ -244,6 +246,9 @@ class ReplayApp(App[None]):
                 self.query_one(StageNavigator).reveal(self._selected_stage_id)
 
     def action_cancel_load(self) -> None:
+        if not self._navigation and self._job is None:
+            self.action_focus_stages()
+            return
         if self._navigation:
             self._stop_navigation()
             if self._selected_stage_id is not None:
@@ -468,18 +473,35 @@ class ReplayApp(App[None]):
         self._update_status()
 
     def _show_tab(self, tab_id: str) -> None:
+        inspecting = not self.query_one(StageNavigator).has_focus
         self.query_one("#inspector", TabbedContent).active = tab_id
         if self.screen.has_class("narrow") and self.query_one("#sidebar").display:
             self.action_toggle_sidebar()
+        elif inspecting:
+            self.call_after_refresh(self._focus_inspector)
+
+    def action_step(self, delta: int) -> None:
+        navigator = self.query_one(StageNavigator)
+        current = navigator.selected_stage_id or self._selected_stage_id
+        result = self._debugger.result if self._debugger else None
+        if current and result and 1 <= current + delta <= len(result.plan):
+            navigator.reveal(current + delta)
+
+    def _focus_inspector(self) -> None:
+        self.query_one(f"#{self._active_tab}").query_one(
+            "DataTable, SQLView, MetricsView"
+        ).focus()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if (
-            self.screen.has_class("narrow")
-            and isinstance(event.option_list, StageNavigator)
+            isinstance(event.option_list, StageNavigator)
             and event.option_id
             and event.option_id.isdecimal()
         ):
-            self.action_toggle_sidebar()
+            if self.screen.has_class("narrow"):
+                self.action_toggle_sidebar()
+            else:
+                self._focus_inspector()
 
     def action_focus_stages(self) -> None:
         self.query_one("#sidebar").display = True
@@ -490,9 +512,7 @@ class ReplayApp(App[None]):
         sidebar = self.query_one("#sidebar")
         if sidebar.display:
             sidebar.display = False
-            self.query_one(f"#{self._active_tab}").query_one(
-                "DataTable, SQLView, MetricsView"
-            ).focus()
+            self._focus_inspector()
             self._update_status()
         else:
             self.action_focus_stages()

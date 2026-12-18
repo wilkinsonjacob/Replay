@@ -49,6 +49,9 @@ class HelpScreen(ModalScreen[None]):
             yield Static(
                 "NAVIGATION\n"
                 "  ↑ / ↓     Move in the stage list\n"
+                "  [ / ]     Previous / next stage from any panel\n"
+                "  Enter     Focus the inspector from a stage\n"
+                "  Esc       Cancel loading or return to stages\n"
                 "  ← / →     Collapse / expand group\n"
                 "  s         Return to the stage list\n"
                 "  f         Hide / show the sidebar\n"

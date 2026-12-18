@@ -1499,6 +1499,7 @@ async def test_script_navigation(tui_debugger: Debugger) -> None:
         assert nav.stage_title(3) == "QUALIFY rn <= 2"
         await pilot.press("left", "down", "down")
         assert nav.selected_stage_id == 4
+        await wait_for_stage(app, 4)
         for item in result.stages:
             app.select_stage(item.stage.id)
             await pilot.pause()
@@ -1560,6 +1561,21 @@ async def test_narrow_stage_picker(tui_debugger: Debugger) -> None:
         await pilot.pause()
         assert sidebar.display
         assert app.selected_stage_id == 2
+
+
+@pytest.mark.asyncio
+async def test_inspector_navigation(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        await pilot.press("enter")
+        assert app.query_one(DataTable).has_focus
+        await pilot.press("right_square_bracket")
+        await wait_for_stage(app, 2)
+        assert app.query_one(DataTable).has_focus
+        await pilot.press("left_square_bracket")
+        await wait_for_stage(app, 1)
+        await pilot.press("escape")
+        assert app.query_one(StageNavigator).has_focus
 
 
 @pytest.mark.asyncio
