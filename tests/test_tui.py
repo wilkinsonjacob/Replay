@@ -60,6 +60,10 @@ async def test_saved_settings(tui_debugger: Debugger) -> None:
         screen.query_one("#startup", Select).value = "sql-tab"
         await pilot.click("#save")
 
+    loader = ExtractionApp(Preparation([]), lambda: None)
+    async with loader.run_test():
+        assert loader.theme == "nord"
+
     saved = ReplayApp(tui_debugger)
     async with saved.run_test(size=(120, 32)):
         assert saved.page_size == 2

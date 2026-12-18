@@ -20,6 +20,7 @@ from replay.connectors import (
     TableReference,
 )
 from replay.exceptions import ReplayError
+from replay.tui.screens.settings import Settings
 
 
 def _bar(width: int, percentage: float | None, elapsed: float, color: str) -> Text:
@@ -129,6 +130,9 @@ class ExtractionApp(App[bool]):
         self.query_one("#transfer").set_class(compact, "compact")
 
     def on_mount(self) -> None:
+        theme = Settings.load().theme
+        if theme in self.available_themes:
+            self.theme = theme
         self.preparation_task = self.pool.submit(self.job)
         self.set_interval(0.1, self.refresh_progress)
 
