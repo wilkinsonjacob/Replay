@@ -109,9 +109,7 @@ class SettingsScreen(ModalScreen[None]):
             )
             path = settings_path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(asdict(settings), indent=2), encoding="utf-8"
-            )
+            path.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
         except (ValueError, OSError) as exc:
             self.query_one("#error", Static).update(str(exc))
             return
