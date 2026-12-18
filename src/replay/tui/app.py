@@ -150,7 +150,8 @@ class ReplayApp(App[None]):
             with navigator.prevent(OptionList.OptionHighlighted):
                 navigator.reveal(stage_id)
         if self._job is not None:
-            self._pending = None if stage_id == self._loading_stage else stage_id
+            duplicate = stage_id == self._loading_stage and not self._cancelling
+            self._pending = None if duplicate else stage_id
             return
         if (
             (background or result.planned_stages)

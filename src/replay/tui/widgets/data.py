@@ -1,10 +1,51 @@
+from rich.style import Style
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
+from textual.strip import Strip
 from textual.widgets import Button, DataTable, Static
 
 from replay.models import DataPage
+
+
+class PreviewTable(DataTable[Text]):
+    """Render only visible cells for wide, single-line, row-cursor previews."""
+
+    def _render_line(self, y: int, x1: int, x2: int, base_style: Style) -> Strip:
+        # Textual normally renders every cell before cropping the row.
+        if len(self.columns) < 24 or self.virtual_size.width <= self.size.width:
+            return super()._render_line(y, x1, x2, base_style)
+        row = y - 1
+        if row >= self.row_count:
+            return Strip.blank(self.size.width, base_style)
+        style = self._get_row_style(row, base_style)
+        segments = []
+        left = 0
+        start = None
+        for index, column in enumerate(self.ordered_columns):
+            width = column.get_render_width(self)
+            if left >= x2:
+                break
+            if left + width > x1:
+                if start is None:
+                    start = left
+                cell = self._render_cell(
+                    row,
+                    index,
+                    style,
+                    width,
+                    cursor=row == self.cursor_coordinate.row,
+                    hover=row == self.hover_coordinate.row,
+                )
+                segments.extend(cell[0])
+            left += width
+        offset = x1 - (start or 0)
+        return (
+            Strip(segments)
+            .crop(offset, offset + self.size.width)
+            .adjust_cell_length(self.size.width, base_style)
+        )
 
 
 class DataView(Vertical):
@@ -24,7 +65,7 @@ class DataView(Vertical):
         return self._page
 
     def compose(self) -> ComposeResult:
-        yield DataTable(id="data-table", zebra_stripes=True, cursor_type="row")
+        yield PreviewTable(id="data-table", zebra_stripes=True, cursor_type="row")
         with Horizontal(id="pagination"):
             yield Button("p ‹ Prev", id="previous-page", disabled=True, compact=True)
             yield Static("No data", id="page-label")

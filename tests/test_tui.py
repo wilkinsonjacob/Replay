@@ -1282,6 +1282,25 @@ async def wait_for_stage(app: ReplayApp, stage_id: int) -> None:
 
 
 @pytest.mark.asyncio
+async def test_wide_table_only_renders_visible_cells(tui_debugger: Debugger) -> None:
+    columns = ", ".join(f"{i} AS field_{i}" for i in range(123))
+    result = tui_debugger.run(f"SELECT {columns} FROM flights")
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        table = app.query_one(DataTable)
+        with patch.object(table, "_render_cell", wraps=table._render_cell) as render:
+            app.select_stage(len(result.plan))
+            await pilot.pause()
+            assert "field_0" in table.render_line(0).text
+            assert render.call_count < 123
+            render.reset_mock()
+            table.scroll_to(x=table.max_scroll_x, animate=False)
+            await pilot.pause()
+            assert "field_122" in table.render_line(0).text
+            assert render.call_count < 123
+
+
+@pytest.mark.asyncio
 async def test_cancel_active_query(tui_debugger: Debugger) -> None:
     tui_debugger.run(
         "SELECT origin FROM flights WHERE passengers > 150 ORDER BY origin", lazy=True
@@ -1294,13 +1313,11 @@ async def test_cancel_active_query(tui_debugger: Debugger) -> None:
         original(engine, name, "SELECT sum(hash(i)) FROM range(10000000000) t(i)")
 
     app = ReplayApp(tui_debugger)
-    async with app.run_test() as pilot:
+    async with app.run_test():
         with patch.object(Engine, "materialize", slow):
             app.select_stage(2)
-            await pilot.pause(0.08)
-            assert started.is_set()
-            await pilot.press("escape")
-            await pilot.pause(0.2)
+            assert await asyncio.to_thread(started.wait, 3)
+            app.action_cancel_load()
             assert app.selected_stage_id == 1
         app.select_stage(2)
         await wait_for_stage(app, 2)
