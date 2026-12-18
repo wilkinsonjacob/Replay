@@ -2997,6 +2997,49 @@ def test_operator_profile(csv_file: Path) -> None:
         assert d.preview(last) == rows
 
 
+@pytest.mark.parametrize("slowest", [0.004, 0.0])
+def test_operator_profile_scale(
+    csv_file: Path, monkeypatch: pytest.MonkeyPatch, slowest: float
+) -> None:
+    plan = {
+        "query": {"total_time": 0.005, "total_rows_scanned": 12000},
+        "system": {"total_bytes_spilled": 0},
+        "operator": [
+            {
+                "type": "PROJECTION",
+                "name": "PROJECTION",
+                "timing": slowest / 2,
+                "intermediate_rows": 12000,
+                "children": [
+                    {
+                        "type": "TABLE_SCAN",
+                        "name": "SEQ_SCAN",
+                        "timing": slowest,
+                        "intermediate_rows": 12000,
+                        "extra_info": {"Table": "flights"},
+                    }
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(Engine, "profile", lambda self, sql: plan)
+    with Debugger() as d:
+        d.register("flights", csv_file)
+        d.run("SELECT * FROM flights")
+        report = d.metric_report(1, "profile")
+    assert ("Table", "flights") in report
+    assert ("Rows scanned", "12,000") in report
+    assert "fresh" not in str(report)
+    if slowest:
+        scan = dict(report)["1. Sequential scan"]
+        project = dict(report)["2. Select columns"]
+        assert scan.count("█") == 2 * project.count("█") > 0
+        assert "4.00 ms" in scan and "12,000 rows out" in scan
+    else:
+        assert "█" not in str(report)
+        assert "0 ms" in str(report)
+
+
 def test_lazy_size_report(csv_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
 

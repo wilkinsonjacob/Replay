@@ -1578,6 +1578,31 @@ async def test_metrics_reports(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
+async def test_profile_breakdown_resizes(tui_debugger: Debugger) -> None:
+    tui_debugger.run("SELECT * FROM flights WHERE passengers > 100")
+    app = ReplayApp(tui_debugger)
+    async with app.run_test(size=(140, 32)) as pilot:
+        app.select_stage(2)
+        await pilot.press("3")
+        await pilot.click("#metrics-profile")
+        await pilot.pause(0.15)
+        content = str(app.query_one("#metrics-content", Static).content)
+        assert "Stage rerun" in content and "overlap" in content
+        assert "Full bar" in content and "slowest" in content
+        for width in (140, 80, 70, 50):
+            await pilot.resize_terminal(width, 32)
+            await pilot.pause()
+            lines = [strip.text for strip in app.screen._compositor.render_strips()]
+            assert any("Profile" in line for line in lines)
+            if width >= 80:
+                assert any("Columns" in line and "Filters" in line for line in lines)
+            assert any("Sequential scan" in line for line in lines)
+            assert any("█" in line and ("ms" in line or "µs" in line) for line in lines)
+            assert any("rows out" in line for line in lines)
+            assert app.query_one(MetricsView).max_scroll_x == 0
+
+
+@pytest.mark.asyncio
 async def test_script_navigation(tui_debugger: Debugger) -> None:
     result = tui_debugger.run("""
         CREATE TEMP TABLE ranked AS

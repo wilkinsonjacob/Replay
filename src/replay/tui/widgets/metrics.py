@@ -22,6 +22,7 @@ class MetricsView(VerticalScroll):
     current: StageResult | None = None
     previous: StageResult | None = None
     _debugger: Debugger | None = None
+    _profile: Report = ()
 
     @property
     def row_delta(self) -> int | None:
@@ -85,11 +86,12 @@ class MetricsView(VerticalScroll):
         ).tooltip = "Profile values and missing data in each column"
         self.query_one(
             "#metrics-profile", Button
-        ).tooltip = "Run this stage again to rank DuckDB operators by time"
+        ).tooltip = "Rank operators by time. Reruns this stage unless already profiled."
         self._show("overview")
 
     def clear(self) -> None:
         self.current = self.previous = self._debugger = None
+        self._profile = ()
         self.query_one("#metrics-content", Static).update("No stage selected")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -206,11 +208,46 @@ class MetricsView(VerticalScroll):
     def show_report(
         self, mode: str, report: Report, content: Text | None = None
     ) -> None:
+        self._profile = report if mode == "profile" else ()
+        self._render_report(mode, report, content)
+        self.scroll_home(animate=False)
+
+    def on_resize(self) -> None:
+        if self._profile:
+            self._render_report("profile", self._profile)
+
+    def _render_report(
+        self, mode: str, report: Report, content: Text | None = None
+    ) -> None:
         if content is None:
             content = Text()
-        for label, value in report:
-            if label:
-                content.append(f"{label:<22}", style="dim")
+        target = self.query_one("#metrics-content", Static)
+        width = target.content_size.width
+        if mode == "profile":
+            content.append("STAGE PROFILE\n", style="bold cyan")
+            content.append(
+                "Stage rerun excludes writing output. Operator times can overlap.\n\n",
+                style="dim",
+            )
+        for index, (label, value) in enumerate(report):
+            if mode == "profile" and label[:1].isdigit():
+                bar, _, numbers = value.partition("  ")
+                elapsed, _, rows = numbers.partition(" · ")
+                if width >= max(len(label) + 2, 26) + len(value):
+                    content.append(f"{label:<26}", style="bold")
+                else:
+                    content.append(f"\n{label}\n", style="bold")
+                # Separate adjacent bars even when they occupy the full cell height.
+                content.append(
+                    bar.rstrip("─"), style="green" if index % 2 else "dim green"
+                )
+                content.append("─" * bar.count("─"), style="dim")
+                content.append(f"  {elapsed}", style="bold")
+                content.append((" · " if len(value) <= width else "\n") + rows + "\n")
+            elif label:
+                content.append(
+                    f"{label:<18}" if mode == "profile" else f"{label:<22}", style="dim"
+                )
                 content.append(f"{value}\n", style="bold")
             else:
                 content.append(
@@ -221,5 +258,4 @@ class MetricsView(VerticalScroll):
                 "\nTimes include repeated work in cumulative queries. Extraction and verification are excluded.",
                 style="dim",
             )
-        self.query_one("#metrics-content", Static).update(content)
-        self.scroll_home(animate=False)
+        target.update(content)

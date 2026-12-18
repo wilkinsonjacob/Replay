@@ -84,7 +84,7 @@ uv run examples/scripts/preview_loading.py --example complex --parquet --parquet
 
 Under **Metrics**, choose **Size** for an Arrow size estimate or **Columns** for column statistics. Join, filter and group reports run separately. Reports run in the background when requested and stay cached with their stage.
 
-Choose **Metrics → Profile** to rerun the selected stage query with DuckDB's `EXPLAIN ANALYZE`. Replay ranks operators by time and shows output rows and operator details. Parallel operator times can overlap. The profile excludes writing the stage output, so it can differ from the original stage timing. Results are cached until eviction or a new run.
+Choose **Metrics → Profile** to inspect a rerun of the selected stage query with DuckDB's `EXPLAIN ANALYZE`. Operators appear slowest first with their times and output rows. A full bar represents the slowest operator, not the elapsed query time. Parallel operator times can overlap. The profile excludes writing the stage output, so it can differ from the original stage timing. Scroll down for DuckDB details by rank. Results are cached until eviction or a new run.
 
 ## How it works
 

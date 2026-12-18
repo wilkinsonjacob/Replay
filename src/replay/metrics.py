@@ -182,17 +182,25 @@ def details(
     return report
 
 
+def _duration(seconds: float) -> str:
+    if seconds >= 1:
+        return f"{seconds:,.2f} s"
+    if seconds >= 0.001:
+        return f"{seconds * 1000:.2f} ms"
+    if seconds >= 0.000001:
+        return f"{seconds * 1_000_000:.1f} µs"
+    return "<1 µs" if seconds else "0 ms"
+
+
 def operator_profile(engine: Engine, current: StageResult) -> Report:
     """Rank physical operators by time from a fresh execution."""
     stage = current.stage
     plan = engine.profile(stage.execution_sql or stage.sql)
     query = plan["query"]
     report: list[tuple[str, str]] = [
-        ("", "PROFILE / fresh query run"),
-        ("Wall time", f"{query['total_time'] * 1000:,.3f} ms"),
+        ("Elapsed time", _duration(query["total_time"])),
         ("Rows scanned", f"{query['total_rows_scanned']:,}"),
-        ("Spilled", f"{plan['system']['total_bytes_spilled']:,} bytes"),
-        ("", "OPERATORS / longest first"),
+        ("Spilled to disk", f"{plan['system']['total_bytes_spilled']:,} bytes"),
     ]
     queue = list(plan["operator"])
     operators = []
@@ -202,14 +210,40 @@ def operator_profile(engine: Engine, current: StageResult) -> Report:
         if node["type"] not in {"RESULT_COLLECTOR", "EXPLAIN_ANALYZE"}:
             operators.append(node)
     operators.sort(key=lambda op: op["timing"], reverse=True)
+    if not operators:
+        return (*report, ("", "No operators reported"))
+    slowest = operators[0]["timing"]
+    report.append(("", "OPERATORS / slowest first"))
+    scale = f"{_duration(slowest)} (slowest)" if slowest else "No measurable time"
+    report.append(("Full bar", scale))
+    names = {
+        "SEQ_SCAN": "Sequential scan",
+        "READ_PARQUET": "Read Parquet",
+        "CTE": "Build CTE",
+        "CTE_SCAN": "Read CTE",
+        "PROJECTION": "Select columns",
+        "HASH_GROUP_BY": "Group rows",
+        "PERFECT_HASH_GROUP_BY": "Group rows",
+        "ORDER_BY": "Sort",
+        "WINDOW": "Window function",
+    }
+    row_width = max(len(f"{node['intermediate_rows']:,}") for node in operators)
+    for rank, node in enumerate(operators, 1):
+        operator = node["name"].strip()
+        name = names.get(operator, operator.replace("_", " ").capitalize())
+        seconds = node["timing"]
+        # A nonzero operator gets at least one eighth of a cell.
+        units = max(1, round(16 * 8 * seconds / slowest)) if seconds else 0
+        blocks, fraction = divmod(units, 8)
+        bar = "█" * blocks + " ▏▎▍▌▋▊▉"[fraction].strip()
+        count = node["intermediate_rows"]
+        rows = f"{count:>{row_width},} {'row' if count == 1 else 'rows'} out"
+        report.append(
+            (f"{rank}. {name}", f"{bar:─<16}  {_duration(seconds):>9} · {rows}")
+        )
+    report.append(("", "DUCKDB DETAILS"))
     for rank, node in enumerate(operators, 1):
         report.append(("", f"{rank}. {node['name']}"))
-        report.append(
-            (
-                "Time / output",
-                f"{node['timing'] * 1000:,.3f} ms / {node['intermediate_rows']:,} rows",
-            )
-        )
         for key, value in node.get("extra_info", {}).items():
             if key in {
                 "Table",

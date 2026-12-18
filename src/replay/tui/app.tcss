@@ -183,3 +183,11 @@ TabPane {
     border: none;
     padding: 0;
 }
+
+.compact #metrics-size {
+    width: 6;
+}
+
+.compact #metrics-profile {
+    min-width: 9;
+}
