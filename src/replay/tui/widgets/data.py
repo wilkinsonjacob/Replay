@@ -409,10 +409,10 @@ class DataView(Vertical):
                 if column_index >= index:
                     break
                 left += ordered.get_render_width(table)
-            # Anchor just under the active cell; the menu clamps itself on screen.
+            # Anchor at the active cell's top; the menu opens below or fully above.
             anchor = Offset(
                 left - table.scroll_offset.x,
-                region.y + cursor.row + 2 - table.scroll_offset.y,
+                region.y + cursor.row + 1 - table.scroll_offset.y,
             )
             self.app.push_screen(
                 DataMenu(heading, choices, anchor=anchor), self.action_explore

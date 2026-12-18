@@ -84,15 +84,30 @@ class DataMenu(ModalScreen[str | None]):
         screen_w, screen_h = max(self.size.width, 1), max(self.size.height, 1)
         width = min(width, screen_w)
         height = min(height, screen_h)
-        x = self.anchor.x
-        y = self.anchor.y
-        # Prefer opening beside the cell; flip left/up when near the edges.
+        cell_x, cell_top = self.anchor.x, self.anchor.y
+        cell_bottom = cell_top + 1
+        space_below = max(screen_h - cell_bottom, 0)
+        space_above = max(cell_top, 0)
+        x = cell_x
+        # Prefer below; otherwise open fully above. Shrink into the gap so the
+        # selected cell is never covered when the menu is taller than the room.
+        if height <= space_below:
+            y = cell_bottom
+        elif height <= space_above:
+            y = cell_top - height
+        elif space_above >= space_below and space_above > 0:
+            height = space_above
+            y = 0
+        elif space_below > 0:
+            height = space_below
+            y = cell_bottom
+        else:
+            y = 0
         if x + width > screen_w:
-            x = self.anchor.x - width
-        if y + height > screen_h:
-            y = self.anchor.y - height
+            x = cell_x - width
         x = min(max(x, 0), screen_w - width)
         y = min(max(y, 0), screen_h - height)
+        panel.styles.max_height = height
         panel.styles.offset = (x, y)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:

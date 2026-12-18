@@ -1874,23 +1874,59 @@ async def test_explore_menu_does_not_jump_from_bottom(
         table = app.query_one("#data-table", DataTable)
         await pilot.press("enter")
         table.move_cursor(row=table.row_count - 1, column=0)
+        cell_top = table.region.y + table.cursor_coordinate.row + 1
+        cell_bottom = cell_top + 1
         await pilot.press("enter")
         await pilot.pause()
         panel = app.screen.query_one("#data-menu-panel")
         first = panel.styles.offset
         assert panel.styles.visibility == "visible"
         assert (first.x.value, first.y.value) != (0, 0)
-        # Full inner box: title + options + hint fit inside the bordered panel.
-        title = panel.query_one(".dialog-title", Static)
-        options = panel.query_one(OptionList)
-        hint = panel.query_one(".dialog-hint", Static)
+        # Below or fully above — never covering the selected cell.
         assert (
-            title.outer_size.height + options.outer_size.height + hint.outer_size.height
-            <= panel.size.height
+            panel.region.y >= cell_bottom or panel.region.bottom <= cell_top
         )
         await pilot.pause()
         assert panel.styles.offset == first
         await pilot.press("escape")
+
+
+@pytest.mark.asyncio
+async def test_explore_menu_opens_above_bottom_cell(
+    tui_debugger: Debugger, tmp_path: Path
+) -> None:
+    """Near the bottom of a short terminal, the menu sits above the cell."""
+    rows = "\n".join(f"{i},ATL,{100 + i}" for i in range(1, 40))
+    (tmp_path / "flights.csv").write_text(
+        "flight_id,origin,passengers\n" + rows + "\n"
+    )
+    with Debugger() as db:
+        db.register("flights", tmp_path / "flights.csv")
+        db.run("SELECT * FROM flights")
+        app = ReplayApp(db, page_size=30)
+        async with app.run_test(size=(90, 24)) as pilot:
+            table = app.query_one("#data-table", DataTable)
+            await pilot.press("enter")
+            table.move_cursor(row=table.row_count - 1, column=0)
+            cell_top = (
+                table.region.y
+                + table.cursor_coordinate.row
+                + 1
+                - table.scroll_offset.y
+            )
+            cell_bottom = cell_top + 1
+            await pilot.press("enter")
+            await pilot.pause()
+            panel = app.screen.query_one("#data-menu-panel")
+            assert panel.styles.visibility == "visible"
+            assert panel.region.bottom <= cell_top
+            assert panel.region.y >= 0
+            assert panel.region.bottom <= app.size.height
+            # Cell itself must stay clear of the menu.
+            assert not (
+                panel.region.y < cell_bottom and panel.region.bottom > cell_top
+            )
+            await pilot.press("escape")
 
 
 @pytest.mark.asyncio
