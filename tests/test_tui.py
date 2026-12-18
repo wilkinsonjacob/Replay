@@ -1859,6 +1859,26 @@ async def test_explore_menu_stays_on_screen(tui_debugger: Debugger) -> None:
         assert region.x >= 0 and region.y >= 0
         assert region.right <= app.size.width
         assert region.bottom <= app.size.height
+        assert float(panel.styles.opacity) == 1
+        await pilot.press("escape")
+
+
+@pytest.mark.asyncio
+async def test_explore_menu_does_not_jump_from_bottom(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=20)
+    async with app.run_test(size=(100, 40)) as pilot:
+        table = app.query_one("#data-table", DataTable)
+        await pilot.press("enter")
+        table.move_cursor(row=table.row_count - 1, column=0)
+        await pilot.press("enter")
+        await pilot.pause()
+        panel = app.screen.query_one("#data-menu-panel")
+        first = panel.styles.offset
+        assert float(panel.styles.opacity) == 1
+        await pilot.pause()
+        assert panel.styles.offset == first
         await pilot.press("escape")
 
 

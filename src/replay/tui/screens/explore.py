@@ -62,20 +62,23 @@ class DataMenu(ModalScreen[str | None]):
         if self.anchor is None:
             return
         panel = self.query_one("#data-menu-panel")
-        # Cap height and place immediately with the fixed CSS width so the first
-        # paint is already near the cell (no center → offset teleport).
+        # Cap height, stay invisible until the real size is known, then place
+        # once — an early estimate-based place jumps downward on bottom cells.
         panel.styles.max_height = max(8, self.size.height - 1)
-        self._place(width=40, height=min(28, max(self.size.height - 1, 8)))
-        self.call_after_refresh(self._place)
+        panel.styles.opacity = 0
+        self.call_after_refresh(self._reveal)
 
-    def _place(self, width: int | None = None, height: int | None = None) -> None:
+    def _reveal(self) -> None:
+        self._place()
+        self.query_one("#data-menu-panel").styles.opacity = 1
+
+    def _place(self) -> None:
         if self.anchor is None:
             return
         panel = self.query_one("#data-menu-panel")
         screen_w, screen_h = max(self.size.width, 1), max(self.size.height, 1)
-        width = min(width or max(panel.outer_size.width, 40), screen_w)
-        height = min(height or max(panel.outer_size.height, 1), screen_h)
-        panel.styles.max_height = height
+        width = min(max(panel.outer_size.width, 40), screen_w)
+        height = min(max(panel.outer_size.height, 1), screen_h)
         x = self.anchor.x
         y = self.anchor.y
         # Prefer opening beside the cell; flip left/up when near the edges.
