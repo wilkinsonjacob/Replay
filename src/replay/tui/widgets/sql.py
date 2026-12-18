@@ -12,6 +12,7 @@ from replay.models import Operation, Stage
 
 
 def _format_sql(sql: str) -> str:
+    """Format SQL for display using DuckDB syntax."""
     try:
         return sqlglot.parse_one(sql, read="duckdb").sql(dialect="duckdb", pretty=True)
     except SqlglotError:
@@ -48,19 +49,23 @@ class SQLView(VerticalScroll):
     """Syntax-highlighted SQL for a transformation stage."""
 
     def __init__(self, *, id: str | None = None) -> None:
+        """Initialize the SQL view."""
         super().__init__(id=id)
         self._sql: str | None = None
         self._first_change = 1
 
     @property
     def sql(self) -> str | None:
+        """Return the raw SQL of the loaded stage."""
         return self._sql
 
     def compose(self) -> ComposeResult:
+        """Compose the SQL summary and syntax-highlighted content."""
         yield Static("", id="sql-summary", markup=False)
         yield Static("No stage selected", id="sql-content", markup=False)
 
     def load(self, stage: Stage, previous: Stage | None = None) -> None:
+        """Load and highlight a stage's SQL against an optional previous stage."""
         self._sql = stage.sql
         formatted = _format_sql(stage.sql)
         lines = formatted.splitlines()
@@ -109,9 +114,11 @@ class SQLView(VerticalScroll):
         self.call_after_refresh(self._reveal_change)
 
     def on_show(self) -> None:
+        """Scroll to the first changed line when the view becomes visible."""
         self.call_after_refresh(self._reveal_change)
 
     def _reveal_change(self) -> None:
+        """Scroll the view to reveal the first highlighted line."""
         # Wrapped SQL can occupy many more screen rows than source lines.
         content = self.query_one("#sql-content", Static)
         target = self._first_change - 1
@@ -123,6 +130,7 @@ class SQLView(VerticalScroll):
         self.scroll_to(y=max(0, target - 3), animate=False)
 
     def clear(self) -> None:
+        """Reset the SQL view to its empty state."""
         self._sql = None
         self._first_change = 1
         self.query_one("#sql-summary", Static).update("")

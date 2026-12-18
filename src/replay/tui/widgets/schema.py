@@ -8,14 +8,17 @@ class SchemaView(Vertical):
     """Column schema for a materialized stage."""
 
     def __init__(self, *, id: str | None = None) -> None:
+        """Initialize the schema view."""
         super().__init__(id=id)
         self._schema: tuple[tuple[str, str], ...] = ()
 
     @property
     def schema(self) -> tuple[tuple[str, str], ...]:
+        """Return the currently loaded schema."""
         return self._schema
 
     def compose(self) -> ComposeResult:
+        """Compose the summary header and schema table."""
         yield Static("No stage selected", id="schema-summary")
         yield DataTable(id="schema-table", zebra_stripes=True, cursor_type="row")
 
@@ -24,6 +27,7 @@ class SchemaView(Vertical):
         schema: tuple[tuple[str, str], ...],
         previous: tuple[tuple[str, str], ...] | None = None,
     ) -> None:
+        """Load a stage schema and optional previous schema for diffing."""
         self._schema = schema
         table = self.query_one("#schema-table", DataTable)
         table.clear(columns=True)
@@ -63,6 +67,7 @@ class SchemaView(Vertical):
         self.query_one("#schema-summary", Static).update(summary)
 
     def clear(self) -> None:
+        """Reset the schema view to its empty state."""
         self._schema = ()
         self.query_one("#schema-table", DataTable).clear(columns=True)
         self.query_one("#schema-summary", Static).update("No stage selected")
