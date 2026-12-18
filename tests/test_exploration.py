@@ -89,8 +89,10 @@ def test_stats_and_export_use_matching_rows(tmp_path: Path) -> None:
         db.run("SELECT * FROM items")
         view = Exploration(filters=(Filter("city", "=", "NY"),), hidden=("city",))
         stats = db.column_stats(1, "qty", view)
+        assert "Quick statistics" in stats and "Value distribution" in stats
         assert "Distinct: 2" in stats and "Nulls: 1" in stats
         assert "Min: 20" in stats and "Max: 100" in stats
+        assert "–" in stats  # numeric bucket range
         assert "NY" in db.column_stats(1, "city", view)
         output = tmp_path / "view.csv"
         db.export_csv(1, view, output)

@@ -147,6 +147,20 @@ TabPane {
     align: center middle;
 }
 
+DataMenu {
+    align: left top;
+    background: transparent;
+}
+
+DataMenu #data-menu-panel {
+    width: 40;
+    height: auto;
+    max-height: 28;
+    padding: 0 1;
+    border: round $primary;
+    background: $surface;
+}
+
 .data-dialog > Vertical, .data-dialog > VerticalScroll {
     width: 58;
     height: auto;
@@ -179,7 +193,7 @@ TabPane {
     margin-left: 1;
 }
 
-DataMenu > Vertical, ColumnsScreen > Vertical {
+ColumnsScreen > Vertical {
     height: 25;
 }
 

@@ -60,9 +60,9 @@ class NavigationFooter(Footer):
                 keys.extend(
                     [
                         ("down", "↑↓", "Rows"),
-                        ("right", "←→", "Cells"),
-                        ("enter", "Enter", "Explore"),
+                        ("right", "←→", "Scroll"),
                         ("slash", "/", "Search"),
+                        ("enter", "Enter", "Explore"),
                     ]
                 )
             elif isinstance(focused, DataTable):
@@ -73,6 +73,15 @@ class NavigationFooter(Footer):
                 keys.append(("tab", "Tab", "Focus"))
             if any(isinstance(node, DataView) for node in focused.ancestors_with_self):
                 keys.append(("n", "p/n", "Page"))
+            if focused.id == "data-table" and self.app.size.width >= 96:
+                keys.extend(
+                    [
+                        ("ctrl+f", "Ctrl+F", "Filter"),
+                        ("c", "c", "Columns"),
+                        ("space", "Space", "Inspect"),
+                        ("y", "y", "Copy"),
+                    ]
+                )
             keys.extend(
                 [
                     ("right_square_bracket", "[ ]", "Stage"),

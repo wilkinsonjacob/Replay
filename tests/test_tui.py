@@ -1772,7 +1772,7 @@ async def test_footer_spacing_and_clicks(tui_debugger: Debugger, width: int) -> 
         await pilot.click(Footer, offset=(row.index("Inspect"), 0))
         assert app.query_one(DataTable).has_focus
         row = app.screen._compositor.render_strips()[-1].text
-        assert row.startswith("↑↓ Rows  ←→ Cells  Enter Explore  / Search  p/n Page")
+        assert row.startswith("↑↓ Rows  ←→ Scroll  / Search  Enter Explore")
         await pilot.click(Footer, offset=(row.index("p/n"), 0))
         page = app.query_one(DataView).current_page
         assert page and page.page == 2
@@ -1853,7 +1853,9 @@ async def test_filter_no_matches_and_remove(tui_debugger: Debugger) -> None:
         await pilot.pause(0.2)
         view = app.query_one(DataView)
         assert view.current_page and view.current_page.total_rows == 0
-        assert "0 of 6" in str(view.query_one("#page-label", Static).content)
+        assert "0 matching rows of 6" in str(
+            view.query_one("#page-label", Static).content
+        )
         await pilot.click("#remove-0")
         await pilot.pause(0.2)
         assert view.current_page == tui_debugger.page(1)

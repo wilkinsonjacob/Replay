@@ -377,19 +377,67 @@ class Debugger:
             f"min({key}), max({key}) {source}",
             params,
         ).fetchall()[0]
-        top = self._engine.execute(
-            f"SELECT {key}, count(*) {source} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
-            params,
-        ).fetchall()
         lines = [
-            f"Rows: {count:,}    Distinct: {distinct:,}    Nulls: {nulls:,}",
+            "Quick statistics",
+            f"Distinct: {distinct:,}    Nulls: {nulls:,}",
             f"Min: {low}    Max: {high}" if count > nulls else "No non-null values",
-            "\nMost frequent values",
+            f"Rows: {count:,}",
+            "\nValue distribution",
         ]
-        for value, n in top:
-            lines.append(
-                f"{'█' * round(12 * n / count):12} {n:>8,}   {'NULL' if value is None else value}"
-            )
+        dtype = next((t for name, t in self.schema(stage_id) if name == column), "")
+        numeric = dtype.upper() in {
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "HUGEINT",
+            "FLOAT",
+            "DOUBLE",
+            "DECIMAL",
+            "NUMERIC",
+            "REAL",
+        } or dtype.upper().startswith("DECIMAL")
+        if count == 0:
+            lines.append("No matching rows")
+        elif (
+            numeric
+            and count > nulls
+            and low is not None
+            and high is not None
+            and low != high
+        ):
+            clause = " WHERE " if " WHERE " not in source else " AND "
+            lo, hi = float(low), float(high)
+            span = hi - lo
+            buckets = self._engine.execute(
+                f"""
+                SELECT bucket, count(*) FROM (
+                    SELECT LEAST(9, GREATEST(0, CAST(floor(
+                        (try_cast({key} AS DOUBLE) - ?) * 10 / ?
+                    ) AS INTEGER))) AS bucket
+                    {source}{clause}{key} IS NOT NULL
+                ) GROUP BY 1 ORDER BY 1
+                """,
+                [lo, span, *params],
+            ).fetchall()
+            largest = max((n for _, n in buckets), default=1)
+            for bucket, n in buckets:
+                if bucket is None:
+                    continue
+                start = lo + span * bucket / 10
+                end = lo + span * (bucket + 1) / 10
+                bar = "█" * max(1, round(20 * n / largest))
+                lines.append(f"{bar:20} {n:>8,}   {start:g} – {end:g}")
+        else:
+            top = self._engine.execute(
+                f"SELECT {key}, count(*) {source} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 12",
+                params,
+            ).fetchall()
+            largest = max((n for _, n in top), default=1)
+            for value, n in top:
+                bar = "█" * max(1, round(20 * n / largest))
+                label = "NULL" if value is None else value
+                lines.append(f"{bar:20} {n:>8,}   {label}")
         return "\n".join(lines)
 
     def export_csv(self, stage_id: int, view: Exploration, path: Path) -> None:

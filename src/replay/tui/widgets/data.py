@@ -8,6 +8,7 @@ from rich.style import Style
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, HorizontalScroll, Vertical
+from textual.geometry import Offset
 from textual.message import Message
 from textual.strip import Strip
 from textual.widgets import Button, DataTable, Static
@@ -264,10 +265,10 @@ class DataView(Vertical):
             next_button.disabled = True
             return
         if self.view.filtered:
-            pages = (
-                f" · {page.page:,}/{page.total_pages:,}" if page.total_pages > 1 else ""
-            )
-            label.update(f"{page.total_rows:,} of {self._total:,} rows{pages}")
+            text = f"{page.total_rows:,} matching rows of {self._total:,}"
+            if page.total_pages > 1:
+                text += f"               Page {page.page:,} / {page.total_pages:,}"
+            label.update(text)
         elif page.total_rows == 0:
             label.update("0 rows · No records at this stage")
         elif page.total_pages == 1:
@@ -364,15 +365,19 @@ class DataView(Vertical):
             choices = [("asc", "Sort ascending"), ("desc", "Sort descending")]
             if view.sort:
                 choices.append(("unsort", "Restore original order"))
-            choices.append(("filter", "Filter by value…    Ctrl+F"))
+            choices.append(("filter", "Filter by value…"))
             if page.rows:
+                shown = "NULL" if value is None else text
+                if len(shown) > 32:
+                    shown = shown[:29] + "…"
+                quoted = shown if value is None else f'"{shown}"'
                 choices.extend(
                     [
-                        ("keep", "Keep only this value"),
-                        ("exclude", "Exclude this value"),
+                        ("keep", f"Keep only {quoted}"),
+                        ("exclude", f"Exclude {quoted}"),
                         ("follow", "Follow value across compatible stages"),
-                        ("inspect", "Inspect cell    Space"),
-                        ("copy", "Copy cell    y"),
+                        ("inspect", "Inspect cell"),
+                        ("copy", "Copy value"),
                         ("row", "Copy row"),
                     ]
                 )
@@ -387,17 +392,25 @@ class DataView(Vertical):
                 choices.append(("hide", "Hide column"))
             choices.extend(
                 [
-                    ("columns", "Choose columns…    c"),
-                    ("search", "Search stage…    /"),
+                    ("columns", "Choose columns…"),
+                    ("search", "Search data…"),
                     ("page", "Copy visible page"),
                     ("export", "Export matching rows to CSV…"),
-                    ("reset", "Clear all    Ctrl+R"),
+                    ("reset", "Clear all"),
                 ]
             )
             heading = f"{column} · {dtype}"
             if page.rows:
                 heading += f"\n{text[:80]}"
-            self.app.push_screen(DataMenu(heading, choices), self.action_explore)
+            region = table.region
+            cursor = table.cursor_coordinate
+            anchor = Offset(
+                region.x + min(index * 12, max(region.width - 40, 0)),
+                region.y + cursor.row + 2,
+            )
+            self.app.push_screen(
+                DataMenu(heading, choices, anchor=anchor), self.action_explore
+            )
         elif action == "reset":
             apply(Exploration())
         elif action == "search":
@@ -437,7 +450,8 @@ class DataView(Vertical):
             columns((*view.hidden, column))
         elif action == "columns":
             self.app.push_screen(
-                ColumnsScreen(tuple(self._schema), view.hidden), columns
+                ColumnsScreen(tuple(self._schema), view.hidden, pinned=view.pinned),
+                columns,
             )
         elif action == "stats":
             self.post_message(self.Requested(page, view, stats=column))

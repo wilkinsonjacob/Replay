@@ -2,6 +2,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Key
+from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Select, SelectionList, Static
 from textual.widgets.option_list import Option
@@ -12,18 +13,34 @@ from replay.exploration import Filter
 class DataMenu(ModalScreen[str | None]):
     BINDINGS = [("escape", "dismiss", "Cancel")]
 
-    def __init__(self, title: str, actions: list[tuple[str, str]]) -> None:
+    def __init__(
+        self,
+        title: str,
+        actions: list[tuple[str, str]],
+        *,
+        anchor: Offset | None = None,
+    ) -> None:
         super().__init__(classes="data-dialog")
         self.heading = title
         self.actions = actions
+        self.anchor = anchor
 
     def compose(self) -> ComposeResult:
-        with Vertical():
+        with Vertical(id="data-menu-panel"):
             yield Static(self.heading, markup=False, classes="dialog-title")
             yield OptionList(
                 *(Option(Text(label), id=key) for key, label in self.actions)
             )
             yield Static("↑↓ Select   Enter Apply   Esc Cancel", classes="dialog-hint")
+
+    def on_mount(self) -> None:
+        if self.anchor is None:
+            return
+        panel = self.query_one("#data-menu-panel")
+        # Keep the menu near the cell/header that opened it.
+        x = min(max(self.anchor.x, 0), max(0, self.size.width - 40))
+        y = min(max(self.anchor.y, 0), max(0, self.size.height - 12))
+        panel.styles.offset = (x, y)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option_id)
@@ -66,6 +83,16 @@ class FilterScreen(ModalScreen[Filter | None]):
             comparisons.extend(
                 [("Contains", "contains"), ("Starts with", "starts with")]
             )
+        elif self.dtype in ("DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"):
+            comparisons.extend(
+                [
+                    ("On or after", ">="),
+                    ("On or before", "<="),
+                    ("After", ">"),
+                    ("Before", "<"),
+                    ("Between (inclusive)", "between"),
+                ]
+            )
         elif self.dtype != "BOOLEAN":
             comparisons.extend(
                 [
@@ -84,8 +111,9 @@ class FilterScreen(ModalScreen[Filter | None]):
                 classes="dialog-title",
             )
             yield Select(comparisons, value="=", allow_blank=False)
+            date_like = self.dtype.startswith(("DATE", "TIMESTAMP"))
             yield Input(
-                placeholder="YYYY-MM-DD" if self.dtype == "DATE" else "Value",
+                placeholder="YYYY-MM-DD" if date_like else "Value",
                 id="value",
             )
             yield Input(placeholder="Upper bound", id="upper")
@@ -130,21 +158,30 @@ class FilterScreen(ModalScreen[Filter | None]):
 class ColumnsScreen(ModalScreen[tuple[str, ...] | None]):
     BINDINGS = [("escape", "dismiss", "Cancel")]
 
-    def __init__(self, columns: tuple[str, ...], hidden: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        columns: tuple[str, ...],
+        hidden: tuple[str, ...],
+        *,
+        pinned: tuple[str, ...] = (),
+    ) -> None:
         super().__init__(classes="data-dialog")
         self.columns = columns
         self.hidden = set(hidden)
+        self.pinned = set(pinned)
+        self._initial_hidden = set(hidden)
         self.matches: list[str] = []
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static("Visible columns", classes="dialog-title")
-            yield Input(placeholder="Find a column")
+            yield Static("Columns", classes="dialog-title")
+            yield Input(placeholder="Search: column name")
             yield SelectionList[str]()
             yield Static(classes="dialog-hint")
             with Horizontal():
-                yield Button("All", id="all")
-                yield Button("None", id="none")
+                yield Button("Show all", id="all")
+                yield Button("Hide all", id="none")
+                yield Button("Reset", id="reset")
                 yield Button("Cancel", id="cancel")
                 yield Button("Apply", variant="primary", id="apply-columns")
 
@@ -154,11 +191,19 @@ class ColumnsScreen(ModalScreen[tuple[str, ...] | None]):
     def on_input_changed(self, event: Input.Changed) -> None:
         self._show(event.value.casefold())
 
+    def _label(self, column: str) -> Text:
+        label = Text(column)
+        if column in self.pinned:
+            label.append("  Pinned", style="dim italic")
+        return label
+
     def _show(self, search: str) -> None:
         options = self.query_one(SelectionList)
         self.matches = [c for c in self.columns if search in c.casefold()]
         options.clear_options()
-        options.add_options([(Text(c), c, c not in self.hidden) for c in self.matches])
+        options.add_options(
+            [(self._label(c), c, c not in self.hidden) for c in self.matches]
+        )
         options.highlighted = 0 if self.matches else None
         self._count()
 
@@ -170,7 +215,7 @@ class ColumnsScreen(ModalScreen[tuple[str, ...] | None]):
     def _count(self) -> None:
         count = len(self.columns) - len(self.hidden)
         self.query_one(".dialog-hint", Static).update(
-            f"{count} of {len(self.columns)} visible · Space toggles"
+            f"{count} of {len(self.columns)} columns visible · Space toggles"
         )
         self.query_one("#apply-columns").disabled = not count
 
@@ -186,6 +231,9 @@ class ColumnsScreen(ModalScreen[tuple[str, ...] | None]):
                 options.select_all()
             case "none":
                 options.deselect_all()
+            case "reset":
+                self.hidden = set(self._initial_hidden)
+                self._show(self.query_one(Input).value.casefold())
             case "apply-columns":
                 self.dismiss(tuple(c for c in self.columns if c in self.hidden))
             case _:
