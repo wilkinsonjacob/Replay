@@ -41,6 +41,7 @@ class HelpScreen(ModalScreen[None]):
     """
 
     def compose(self) -> ComposeResult:
+        """Compose the help dialog layout."""
         with VerticalScroll(id="help-dialog"):
             yield Static(
                 "Keyboard Shortcuts",
