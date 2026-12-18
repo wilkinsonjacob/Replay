@@ -22,6 +22,10 @@ Footer {
     dock: bottom;
 }
 
+NavigationFooter > FooterKey {
+    margin-right: 2;
+}
+
 #workspace {
     height: 1fr;
     layout: horizontal;

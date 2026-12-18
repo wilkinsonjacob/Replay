@@ -1735,6 +1735,23 @@ async def test_contextual_footer(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("width", [60, 120])
+async def test_footer_spacing_and_clicks(tui_debugger: Debugger, width: int) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await pilot.press("s")
+        row = app.screen._compositor.render_strips()[-1].text
+        assert row.startswith("↑↓ Move  Enter Inspect  / Find  g Jump  ←→ Fold  ? Help")
+        await pilot.click(Footer, offset=(row.index("Inspect"), 0))
+        assert app.query_one(DataTable).has_focus
+        row = app.screen._compositor.render_strips()[-1].text
+        assert row.startswith("↑↓ Rows  ←→ Scroll  p/n Page  [ ] Stage  Esc Back")
+        await pilot.click(Footer, offset=(row.index("p/n"), 0))
+        page = app.query_one(DataView).current_page
+        assert page and page.page == 2
+
+
+@pytest.mark.asyncio
 async def test_inspector_navigation(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     async with app.run_test() as pilot:
