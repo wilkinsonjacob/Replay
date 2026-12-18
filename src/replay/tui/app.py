@@ -1,6 +1,5 @@
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from functools import lru_cache
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -61,7 +60,6 @@ class ReplayApp(App[None]):
         self._cancelling = False
         self._busy = ""
         self._debugger = debugger
-        self._cached_stage = lru_cache(maxsize=8)(self._read_stage)
         self._page_size = page_size
         self._selected_stage_id: int | None = None
         self._operation: Operation | None = None
@@ -116,7 +114,6 @@ class ReplayApp(App[None]):
 
     def load_execution(self) -> None:
         """Load the debugger's most recent execution."""
-        self._cached_stage.cache_clear()
         navigator = self.query_one(StageNavigator)
         self._selected_stage_id = None
         if self._debugger is None:
@@ -163,7 +160,7 @@ class ReplayApp(App[None]):
             self._loading_stage = stage_id
             self._start_job(
                 f"Loading stage {stage_id:02d}",
-                lambda: self._cached_stage(debugger, stage_id),
+                lambda: self._read_stage(debugger, stage_id),
             )
             job = self._job
 
@@ -176,7 +173,7 @@ class ReplayApp(App[None]):
 
             self.set_timer(0.25, show_loading)
             return
-        self._cached_stage(debugger, stage_id)()
+        self._read_stage(debugger, stage_id)()
 
     def _start_job(self, label: str, work: Callable[[], Callable[[], None]]) -> None:
         """Serialize DuckDB work and apply its result on the UI thread."""
@@ -264,6 +261,8 @@ class ReplayApp(App[None]):
             if stage_id > 1 and not current.stage.starts_branch
             else None
         )
+        result = debugger.result
+        assert result is not None
         page = debugger.page(
             stage_id,
             page=1,
@@ -273,8 +272,6 @@ class ReplayApp(App[None]):
         previous_schema = debugger.schema(previous.stage.id) if previous else None
 
         def display() -> None:
-            result = debugger.result
-            assert result is not None
             self._selected_stage_id = stage_id
             navigator = self.query_one(StageNavigator)
             # Rebuilding the list posts highlight events that can otherwise

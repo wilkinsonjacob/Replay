@@ -1509,18 +1509,6 @@ async def test_skip_transient_stage(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stage_cache_lifetime(tui_debugger: Debugger) -> None:
-    app = ReplayApp(tui_debugger)
-    async with app.run_test():
-        with patch.object(tui_debugger, "page", wraps=tui_debugger.page) as page:
-            app.select_stage(2)
-            app.select_stage(1)
-            assert page.call_count == 1
-            app.load_execution()
-            assert page.call_count == 2
-
-
-@pytest.mark.asyncio
 async def test_navigation_reads_off_ui_thread(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     threads: list[int] = []
