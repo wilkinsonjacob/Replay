@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -23,8 +23,10 @@ from textual.widgets._footer import FooterKey
 
 from replay.debugger import Debugger
 from replay.exceptions import ReplayError
+from replay.exploration import Exploration, Filter
 from replay.models import Operation
 from replay.tui.screens import HelpScreen
+from replay.tui.screens.explore import DataDetail
 from replay.tui.screens.find import FindScreen
 from replay.tui.screens.settings import Settings, SettingsScreen
 from replay.tui.widgets import (
@@ -54,7 +56,16 @@ class NavigationFooter(Footer):
             ]
         else:
             keys = []
-            if isinstance(focused, DataTable):
+            if focused.id == "data-table":
+                keys.extend(
+                    [
+                        ("down", "↑↓", "Rows"),
+                        ("right", "←→", "Cells"),
+                        ("enter", "Enter", "Explore"),
+                        ("slash", "/", "Search"),
+                    ]
+                )
+            elif isinstance(focused, DataTable):
                 keys.extend([("down", "↑↓", "Rows"), ("right", "←→", "Scroll")])
             elif isinstance(focused, (SQLView, MetricsView)):
                 keys.append(("down", "↑↓", "Scroll"))
@@ -80,6 +91,7 @@ class NavigationFooter(Footer):
 class StagePosition:
     tab: str
     page: int = 1
+    view: Exploration = Exploration()
     offsets: dict[str, Offset] = field(default_factory=dict)
     cursors: dict[str, Coordinate] = field(default_factory=dict)
 
@@ -135,6 +147,7 @@ class ReplayApp(App[None]):
         self._operation: Operation | None = None
         self._tab_loaders: dict[str, Callable[[], None]] = {}
         self._positions: dict[int, StagePosition] = {}
+        self._follow: tuple[Filter, str] | None = None
 
     @property
     def page_size(self) -> int:
@@ -193,6 +206,7 @@ class ReplayApp(App[None]):
     def load_execution(self) -> None:
         """Load the debugger's most recent execution."""
         self._positions.clear()
+        self._follow = None
         navigator = self.query_one(StageNavigator)
         self._selected_stage_id = None
         if self._debugger is None:
@@ -278,6 +292,59 @@ class ReplayApp(App[None]):
 
         self._start_job(f"Calculating {event.mode}", calculate)
 
+    def on_data_view_requested(self, event: DataView.Requested) -> None:
+        debugger = self._debugger
+        if (
+            not debugger
+            or self._job
+            or self._navigation
+            or event.source is not self.query_one(DataView).current_page
+        ):
+            return
+        stage_id = event.source.stage_id
+        if stage_id != self._selected_stage_id:
+            return
+        view = event.view
+
+        def calculate() -> Callable[[], None]:
+            if event.stats:
+                stats = debugger.column_stats(stage_id, event.stats, view)
+
+                def show_stats() -> None:
+                    self.push_screen(
+                        DataDetail(f"{event.stats} · Matching rows", stats)
+                    )
+
+                return show_stats
+            if event.export:
+                debugger.export_csv(stage_id, view, event.export)
+                return lambda: self.notify(
+                    f"Exported {event.source.total_rows:,} rows to {event.export}"
+                )
+            page = debugger.page(stage_id, page_size=self._page_size, view=view)
+
+            def display() -> None:
+                position = self._positions.setdefault(
+                    stage_id, StagePosition(self._active_tab)
+                )
+                position.view = view
+                position.page = 1
+                self._follow = view.follow
+                self.query_one(DataView).load(page, view)
+                if self._active_tab == "data-tab":
+                    self._focus_inspector()
+
+            return display
+
+        label = (
+            "Column statistics"
+            if event.stats
+            else "Exporting CSV"
+            if event.export
+            else "Updating view"
+        )
+        self._start_job(label, calculate)
+
     def _finish_job(self) -> None:
         job = self._job
         if job is None:
@@ -362,17 +429,28 @@ class ReplayApp(App[None]):
         result = debugger.result
         assert result is not None
         position = self._positions.get(stage_id)
+        schema = debugger.schema(stage_id)
+        saved = position.view if position else Exploration()
+        paused = False
+        if self._follow:
+            key, dtype = self._follow
+            paused = (key.column, dtype) not in schema
+        view = replace(saved, follow=self._follow, paused=paused)
         page = debugger.page(
             stage_id,
-            page=position.page if position else 1,
+            page=position.page if position and view == saved else 1,
             page_size=self._page_size,
+            view=view,
         )
-        schema = debugger.schema(stage_id)
         previous_schema = debugger.schema(previous.stage.id) if previous else None
 
         def display() -> None:
             self._save_position()
             self._selected_stage_id = stage_id
+            if position and view != saved:
+                position.page = 1
+                position.view = view
+                position.offsets.pop("data-tab", None)
             navigator = self.query_one(StageNavigator)
             # Rebuilding the list posts highlight events that can otherwise
             # supersede a newer request after this callback returns.
@@ -408,7 +486,9 @@ class ReplayApp(App[None]):
             self.query_one("#stage-title", Static).update(title)
             self._operation = current.stage.operation
             self._tab_loaders = {
-                "data-tab": lambda: self.query_one(DataView).load(page),
+                "data-tab": lambda: self.query_one(DataView).load(
+                    page, view, schema=schema, total=current.row_count
+                ),
                 "sql-tab": lambda: self.query_one(SQLView).load(
                     current.stage, previous.stage if previous else None
                 ),
@@ -431,6 +511,18 @@ class ReplayApp(App[None]):
         debugger = self._debugger
         stage_id = self._selected_stage_id
         if debugger is None or stage_id is None or self._job is not None:
+            return
+        data = self.query_one(DataView)
+        view = data.view
+        if view != Exploration():
+
+            def read() -> Callable[[], None]:
+                result = debugger.page(
+                    stage_id, page=page, page_size=self._page_size, view=view
+                )
+                return lambda: data.load(result, view)
+
+            self._start_job(f"Loading page {page}", read)
             return
         data_page = debugger.page(
             stage_id,
@@ -567,6 +659,7 @@ class ReplayApp(App[None]):
         page = self.query_one(DataView).current_page
         if page and page.stage_id == stage_id:
             position.page = page.page
+            position.view = self.query_one(DataView).view
         for tab in ("data-tab", "sql-tab", "metrics-tab", "schema-tab"):
             if tab in self._tab_loaders:
                 continue

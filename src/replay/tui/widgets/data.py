@@ -1,20 +1,31 @@
+import re
 from collections.abc import Iterable
+from dataclasses import replace
+from pathlib import Path
 
 from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.message import Message
 from textual.strip import Strip
 from textual.widgets import Button, DataTable, Static
 from textual.widgets.data_table import RowKey
 
+from replay.exploration import DEFAULT_VIEW, Exploration, Filter
 from replay.models import DataPage
+from replay.tui.screens.explore import (
+    ColumnsScreen,
+    DataDetail,
+    DataMenu,
+    DataPrompt,
+    FilterScreen,
+)
 
 
 class PreviewTable(DataTable[Text]):
-    """Render only visible cells for wide, single-line, row-cursor previews."""
+    """Render only visible cells for wide, single-line previews."""
 
     def _update_dimensions(self, new_rows: Iterable[RowKey]) -> None:
         if len(self.columns) < 24:
@@ -32,7 +43,11 @@ class PreviewTable(DataTable[Text]):
 
     def _render_line(self, y: int, x1: int, x2: int, base_style: Style) -> Strip:
         # Textual normally renders every cell before cropping the row.
-        if len(self.columns) < 24 or self.virtual_size.width <= self.size.width:
+        if (
+            self.fixed_columns
+            or len(self.columns) < 24
+            or self.virtual_size.width <= self.size.width
+        ):
             return super()._render_line(y, x1, x2, base_style)
         row = y - 1
         if row >= self.row_count:
@@ -53,8 +68,8 @@ class PreviewTable(DataTable[Text]):
                     index,
                     style,
                     width,
-                    cursor=row == self.cursor_coordinate.row,
-                    hover=row == self.hover_coordinate.row,
+                    cursor=(row, index) == self.cursor_coordinate,
+                    hover=(row, index) == self.hover_coordinate,
                 )
                 segments.extend(cell[0])
             left += width
@@ -66,8 +81,78 @@ class PreviewTable(DataTable[Text]):
         )
 
 
+class ViewChips(HorizontalScroll):
+    def __init__(self) -> None:
+        super().__init__()
+        self.changes: list[tuple[str, Exploration]] = []
+
+    def compose(self) -> ComposeResult:
+        for index, (label, _) in enumerate(self.changes):
+            yield Button(
+                Text(f"{label} ×"), id=f"remove-{index}", tooltip=label, compact=True
+            )
+
+    def set_view(self, view: Exploration) -> None:
+        self.changes = []
+        if view.search:
+            self.changes.append((f"Find: {view.search}", replace(view, search="")))
+        for i, item in enumerate(view.filters):
+            self.changes.append(
+                (
+                    str(item),
+                    replace(view, filters=view.filters[:i] + view.filters[i + 1 :]),
+                )
+            )
+        if view.follow:
+            state = "Paused" if view.paused else "Follow"
+            self.changes.append(
+                (f"{state}: {view.follow[0]}", replace(view, follow=None, paused=False))
+            )
+        if view.sort:
+            self.changes.append(
+                (
+                    f"{view.sort} {'↓' if view.descending else '↑'}",
+                    replace(view, sort="", descending=False),
+                )
+            )
+        for column in view.pinned:
+            self.changes.append(
+                (
+                    f"Pin: {column}",
+                    replace(view, pinned=tuple(c for c in view.pinned if c != column)),
+                )
+            )
+        if view.hidden:
+            self.changes.append(
+                (f"{len(view.hidden)} hidden", replace(view, hidden=()))
+            )
+        self.refresh(recompose=True)
+
+
 class DataView(Vertical):
     """Paginated view of a materialized SQL stage."""
+
+    BINDINGS = [
+        ("slash", "explore('search')", "Search"),
+        ("ctrl+f", "explore('filter')", "Filter"),
+        ("space", "explore('inspect')", "Inspect"),
+        ("y", "explore('copy')", "Copy"),
+        ("c", "explore('columns')", "Columns"),
+        ("ctrl+r", "explore('reset')", "Clear all"),
+    ]
+
+    class Requested(Message):
+        def __init__(
+            self,
+            source: DataPage,
+            view: Exploration,
+            *,
+            stats: str = "",
+            export: Path | None = None,
+        ) -> None:
+            super().__init__()
+            self.source, self.view = source, view
+            self.stats, self.export = stats, export
 
     class PageRequested(Message):
         def __init__(self, page: int, source: DataPage | None = None) -> None:
@@ -79,27 +164,50 @@ class DataView(Vertical):
         super().__init__(id=id)
         self._page: DataPage | None = None
         self._pending: DataView.PageRequested | None = None
+        self.view = Exploration()
+        self._schema: dict[str, str] = {}
+        self._total = 0
 
     @property
     def current_page(self) -> DataPage | None:
         return self._page
 
     def compose(self) -> ComposeResult:
-        yield PreviewTable(id="data-table", zebra_stripes=True, cursor_type="row")
+        with Horizontal(id="exploration"):
+            yield ViewChips()
+            yield Button("Clear all", id="clear-exploration", compact=True)
+        yield PreviewTable(id="data-table", zebra_stripes=True, cursor_type="cell")
         with Horizontal(id="pagination"):
             yield Button("p ‹ Prev", id="previous-page", disabled=True, compact=True)
             yield Static("No data", id="page-label")
             yield Button("Next › n", id="next-page", disabled=True, compact=True)
 
-    def load(self, page: DataPage) -> None:
+    def load(
+        self,
+        page: DataPage,
+        view: Exploration = DEFAULT_VIEW,
+        *,
+        schema: tuple[tuple[str, str], ...] | None = None,
+        total: int | None = None,
+    ) -> None:
         self._pending = None
         previous = self._page
         self._page = page
+        if schema is not None:
+            self._schema = dict(schema)
+        if total is not None:
+            self._total = total
+        changed = view != self.view
+        if changed:
+            self.view = view
+            self.query_one("#exploration").display = view != Exploration()
+            self.query_one(ViewChips).set_view(view)
         table = self.query_one("#data-table", DataTable)
         # A filter may leave the visible page unchanged. Equality alone
         # isn't enough: e.g. 1 and 1.0 compare equal but render differently.
         if (
             previous is not None
+            and not changed
             and previous.columns == page.columns
             and previous.rows == page.rows
             and all(
@@ -112,14 +220,29 @@ class DataView(Vertical):
             table.scroll_to(0, 0, animate=False, immediate=True)
         else:
             table.clear(columns=True)
-            table.add_columns(*page.columns)
+            table.fixed_columns = len(view.pinned)
+            arrow = " ↓" if view.descending else " ↑"
+            table.add_columns(
+                *(Text(c + (arrow if c == view.sort else "")) for c in page.columns)
+            )
+            pattern = (
+                re.compile(re.escape(view.search), re.IGNORECASE)
+                if view.search
+                else None
+            )
             for row in page.rows:
-                table.add_row(*(self._format_value(value) for value in row))
+                cells = [self._format_value(value) for value in row]
+                if pattern:
+                    for cell in cells:
+                        cell.highlight_regex(pattern, style="bold black on yellow")
+                table.add_row(*cells)
         self._update_pagination()
 
     def clear(self) -> None:
         self._pending = None
         self._page = None
+        self.view = Exploration()
+        self.query_one("#exploration").display = False
         self.query_one("#data-table", DataTable).clear(columns=True)
         self._update_pagination()
 
@@ -140,7 +263,12 @@ class DataView(Vertical):
             previous.disabled = True
             next_button.disabled = True
             return
-        if page.total_rows == 0:
+        if self.view.filtered:
+            pages = (
+                f" · {page.page:,}/{page.total_pages:,}" if page.total_pages > 1 else ""
+            )
+            label.update(f"{page.total_rows:,} of {self._total:,} rows{pages}")
+        elif page.total_rows == 0:
             label.update("0 rows · No records at this stage")
         elif page.total_pages == 1:
             label.update(f"1 page · {page.total_rows:,} rows")
@@ -188,3 +316,159 @@ class DataView(Vertical):
             case "next-page":
                 event.stop()
                 self.request_next_page()
+            case "clear-exploration":
+                self.action_explore("reset")
+            case str(key) if key.startswith("remove-") and self._page:
+                _, view = self.query_one(ViewChips).changes[
+                    int(key.removeprefix("remove-"))
+                ]
+                self.post_message(self.Requested(self._page, view))
+
+    def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        self.query_one(PreviewTable).move_cursor(column=event.column_index)
+        self.action_explore("menu")
+
+    def on_data_table_cell_selected(self) -> None:
+        self.action_explore("menu")
+
+    def action_explore(self, action: str | None) -> None:
+        page = self._page
+        if not page or not action:
+            return
+        table = self.query_one(PreviewTable)
+        row, index = table.cursor_coordinate
+        column = page.columns[index]
+        dtype = self._schema.get(column, "")
+        view = self.view
+        value = page.rows[row][index] if page.rows else None
+        text = self._format_value(value).plain
+
+        def apply(new: Exploration) -> None:
+            self.post_message(self.Requested(page, new))
+
+        def columns(hidden: tuple[str, ...] | None) -> None:
+            if hidden is not None:
+                apply(
+                    replace(
+                        view,
+                        hidden=hidden,
+                        pinned=tuple(c for c in view.pinned if c not in hidden),
+                    )
+                )
+
+        def add_filter(item: Filter | None) -> None:
+            if item is not None and item not in view.filters:
+                apply(replace(view, filters=(*view.filters, item)))
+
+        if action == "menu":
+            choices = [("asc", "Sort ascending"), ("desc", "Sort descending")]
+            if view.sort:
+                choices.append(("unsort", "Restore original order"))
+            choices.append(("filter", "Filter by value…    Ctrl+F"))
+            if page.rows:
+                choices.extend(
+                    [
+                        ("keep", "Keep only this value"),
+                        ("exclude", "Exclude this value"),
+                        ("follow", "Follow value across compatible stages"),
+                        ("inspect", "Inspect cell    Space"),
+                        ("copy", "Copy cell    y"),
+                        ("row", "Copy row"),
+                    ]
+                )
+            choices.extend(
+                [
+                    ("name", "Copy column name"),
+                    ("stats", "Column statistics"),
+                    ("pin", "Unpin column" if column in view.pinned else "Pin column"),
+                ]
+            )
+            if len(page.columns) > 1:
+                choices.append(("hide", "Hide column"))
+            choices.extend(
+                [
+                    ("columns", "Choose columns…    c"),
+                    ("search", "Search stage…    /"),
+                    ("page", "Copy visible page"),
+                    ("export", "Export matching rows to CSV…"),
+                    ("reset", "Clear all    Ctrl+R"),
+                ]
+            )
+            heading = f"{column} · {dtype}"
+            if page.rows:
+                heading += f"\n{text[:80]}"
+            self.app.push_screen(DataMenu(heading, choices), self.action_explore)
+        elif action == "reset":
+            apply(Exploration())
+        elif action == "search":
+            self.app.push_screen(
+                DataPrompt("Search entire stage", "Text in any column", view.search),
+                lambda term: (
+                    apply(replace(view, search=term)) if term is not None else None
+                ),
+            )
+        elif action == "filter":
+            self.app.push_screen(FilterScreen(column, dtype), add_filter)
+        elif action in ("keep", "exclude", "follow"):
+            op = "is null" if value is None else "="
+            if action == "exclude":
+                op = "is not null" if value is None else "!="
+            item = Filter(column, op, value)
+            if action == "follow":
+                apply(replace(view, follow=(item, dtype), paused=False))
+            else:
+                add_filter(item)
+        elif action in ("asc", "desc", "unsort"):
+            apply(
+                replace(
+                    view,
+                    sort="" if action == "unsort" else column,
+                    descending=action == "desc",
+                )
+            )
+        elif action == "pin":
+            pins = (
+                tuple(c for c in view.pinned if c != column)
+                if column in view.pinned
+                else (*view.pinned, column)
+            )
+            apply(replace(view, pinned=pins))
+        elif action == "hide":
+            columns((*view.hidden, column))
+        elif action == "columns":
+            self.app.push_screen(
+                ColumnsScreen(tuple(self._schema), view.hidden), columns
+            )
+        elif action == "stats":
+            self.post_message(self.Requested(page, view, stats=column))
+        elif action == "export":
+
+            def export(path: str | None) -> None:
+                if path:
+                    self.post_message(
+                        self.Requested(page, view, export=Path(path).expanduser())
+                    )
+
+            self.app.push_screen(
+                DataPrompt(
+                    "Export visible columns · all matching rows",
+                    "New file path, e.g. results.csv",
+                ),
+                export,
+            )
+        elif action == "inspect" and page.rows:
+            self.app.push_screen(DataDetail(f"{column} · {dtype}", text))
+        elif action in ("copy", "row", "name", "page"):
+            if action == "name":
+                text = column
+            elif not page.rows:
+                return
+            elif action == "row":
+                text = "\t".join(cell.plain for cell in table.get_row_at(row))
+            elif action == "page":
+                lines = ["\t".join(page.columns)]
+                for i in range(len(page.rows)):
+                    lines.append("\t".join(cell.plain for cell in table.get_row_at(i)))
+                text = "\n".join(lines)
+            self.app.copy_to_clipboard(text)
+            self.notify("Copied", timeout=1)

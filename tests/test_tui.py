@@ -14,6 +14,7 @@ from textual.widgets import (
     Footer,
     Header,
     Input,
+    OptionList,
     Select,
     Static,
     TabbedContent,
@@ -29,6 +30,7 @@ from replay.connectors import (
 from replay.debugger import Debugger
 from replay.engine import Engine
 from replay.exceptions import InspectionError, StageNotFoundError
+from replay.exploration import Exploration
 from replay.models import StageResult
 from replay.tui import ReplayApp
 from replay.tui.extraction import ExtractionApp, Preparation
@@ -1691,7 +1693,7 @@ async def test_restore_wide_scroll(tui_debugger: Debugger) -> None:
         app.select_stage(len(result.plan))
         await pilot.pause()
         table = app.query_one("#data-table", DataTable)
-        assert table.cursor_type == "row"
+        assert table.cursor_type == "cell"
         table.move_cursor(row=30)
         await pilot.pause()
         table.scroll_to(x=100, animate=False)
@@ -1770,10 +1772,151 @@ async def test_footer_spacing_and_clicks(tui_debugger: Debugger, width: int) -> 
         await pilot.click(Footer, offset=(row.index("Inspect"), 0))
         assert app.query_one(DataTable).has_focus
         row = app.screen._compositor.render_strips()[-1].text
-        assert row.startswith("↑↓ Rows  ←→ Scroll  p/n Page  [ ] Stage  Esc Back")
+        assert row.startswith("↑↓ Rows  ←→ Cells  Enter Explore  / Search  p/n Page")
         await pilot.click(Footer, offset=(row.index("p/n"), 0))
         page = app.query_one(DataView).current_page
         assert page and page.page == 2
+
+
+@pytest.mark.asyncio
+async def test_data_search_and_reset(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger, page_size=1)
+    async with app.run_test(size=(105, 30)) as pilot:
+        view = app.query_one(DataView)
+        original = view.current_page
+        assert not view.query_one("#exploration").display
+        await pilot.press("enter", "slash", "a", "t", "l", "enter")
+        await pilot.pause(0.2)
+        page = view.current_page
+        assert page and page.total_rows == 2 and page.rows[0][0] == 1001
+        assert view.query_one("#exploration").display
+        assert view.query_one(DataTable).get_row_at(0)[1].spans
+        await pilot.press("n")
+        await pilot.pause(0.2)
+        assert view.current_page and view.current_page.rows[0][0] == 1002
+        await pilot.press("right_square_bracket")
+        await wait_for_stage(app, 2)
+        assert view.current_page == tui_debugger.page(2, page_size=1)
+        await pilot.press("left_square_bracket")
+        await wait_for_stage(app, 1)
+        assert (
+            view.current_page
+            and view.current_page.page == 2
+            and view.current_page.total_rows == 2
+        )
+        await pilot.pause()
+        assert await pilot.click("#clear-exploration")
+        await pilot.pause(0.2)
+        assert view.current_page == original
+        assert not view.query_one("#exploration").display
+
+
+@pytest.mark.asyncio
+async def test_cell_actions_and_columns(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test(size=(105, 34)) as pilot:
+        view = app.query_one(DataView)
+        await pilot.press("enter", "right", "y")
+        assert app.clipboard == "ATL"
+        await pilot.press("space")
+        assert "ATL" in str(app.screen.query_one("#detail-value", Static).content)
+        await pilot.press("escape", "enter")
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index("keep")
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert view.current_page and view.current_page.total_rows == 2
+        await pilot.click("#data-table", offset=(13, 0))
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index("pin")
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert view.current_page and view.current_page.columns[0] == "origin"
+        assert view.query_one(DataTable).fixed_columns == 1
+        await pilot.press("c", *"passengers", "down", "space")
+        await pilot.click("#apply-columns")
+        await pilot.pause(0.2)
+        assert view.current_page and view.current_page.columns == (
+            "origin",
+            "flight_id",
+        )
+        await pilot.press("ctrl+r")
+        await pilot.pause(0.2)
+        assert view.current_page == tui_debugger.page(1)
+
+
+@pytest.mark.asyncio
+async def test_filter_no_matches_and_remove(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.press("enter", "ctrl+f", *"12345", "enter")
+        await pilot.pause(0.2)
+        view = app.query_one(DataView)
+        assert view.current_page and view.current_page.total_rows == 0
+        assert "0 of 6" in str(view.query_one("#page-label", Static).content)
+        await pilot.click("#remove-0")
+        await pilot.pause(0.2)
+        assert view.current_page == tui_debugger.page(1)
+
+
+@pytest.mark.asyncio
+async def test_follow_across_compatible_stages(tui_debugger: Debugger) -> None:
+    result = tui_debugger.run(
+        "SELECT origin FROM flights WHERE passengers > 100; SELECT * FROM flights",
+        lazy=True,
+    )
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+        await pilot.press("enter", "enter")
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index("follow")
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        for stage, count, paused in [(2, 1, False), (3, 5, True), (4, 1, False)]:
+            await pilot.press("right_square_bracket")
+            await wait_for_stage(app, stage)
+            assert view.view.paused == paused
+            assert view.current_page and view.current_page.total_rows == count
+        assert len(result.plan) == 4
+        await pilot.press("ctrl+r", "left_square_bracket")
+        await wait_for_stage(app, 3)
+        await pilot.press("left_square_bracket")
+        await wait_for_stage(app, 2)
+        assert view.current_page == tui_debugger.page(2)
+        assert not view.view.follow
+
+
+@pytest.mark.asyncio
+async def test_sort_stats_and_export(tui_debugger: Debugger, tmp_path: Path) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test(size=(100, 26)) as pilot:
+        await pilot.press("enter", "enter", "down", "enter")
+        await pilot.pause(0.2)
+        view = app.query_one(DataView)
+        assert view.current_page and view.current_page.rows[0][0] == 1006
+        await pilot.press("enter")
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index("stats")
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert "Distinct: 6" in str(
+            app.screen.query_one("#detail-value", Static).content
+        )
+        await pilot.press("escape", "enter")
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index("export")
+        await pilot.press("enter")
+        path = tmp_path / "export.csv"
+        app.screen.query_one(Input).value = str(path)
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        rows = path.read_text().splitlines()
+        assert len(rows) == 7 and rows[1].startswith("1006,")
+        await pilot.press("slash")
+        assert app.screen.query_one(Input).has_focus
+        await pilot.press("escape")
+        assert view.current_page and view.current_page.rows[0][0] == 1006
 
 
 @pytest.mark.asyncio
@@ -1840,7 +1983,7 @@ async def test_skip_transient_stage(tui_debugger: Debugger) -> None:
             await pilot.pause(0.01)
             nav.highlighted = 2
             await wait_for_stage(app, 3)
-            page.assert_called_once_with(3, page=1, page_size=100)
+            page.assert_called_once_with(3, page=1, page_size=100, view=Exploration())
 
 
 @pytest.mark.asyncio

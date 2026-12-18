@@ -1,0 +1,219 @@
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Key
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, OptionList, Select, SelectionList, Static
+from textual.widgets.option_list import Option
+
+from replay.exploration import Filter
+
+
+class DataMenu(ModalScreen[str | None]):
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+
+    def __init__(self, title: str, actions: list[tuple[str, str]]) -> None:
+        super().__init__(classes="data-dialog")
+        self.heading = title
+        self.actions = actions
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.heading, markup=False, classes="dialog-title")
+            yield OptionList(
+                *(Option(Text(label), id=key) for key, label in self.actions)
+            )
+            yield Static("↑↓ Select   Enter Apply   Esc Cancel", classes="dialog-hint")
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option_id)
+
+
+class DataPrompt(ModalScreen[str | None]):
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+
+    def __init__(self, heading: str, hint: str, value: str = "") -> None:
+        super().__init__(classes="data-dialog")
+        self.heading, self.hint, self.value = heading, hint, value
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.heading, classes="dialog-title")
+            yield Input(self.value, placeholder=self.hint)
+            with Horizontal():
+                yield Button("Cancel", id="cancel")
+                yield Button("Apply", id="apply", variant="primary")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(
+            self.query_one(Input).value if event.button.id == "apply" else None
+        )
+
+
+class FilterScreen(ModalScreen[Filter | None]):
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+
+    def __init__(self, column: str, dtype: str) -> None:
+        super().__init__(classes="data-dialog")
+        self.column, self.dtype = column, dtype
+
+    def compose(self) -> ComposeResult:
+        comparisons = [("Equals", "="), ("Does not equal", "!=")]
+        if self.dtype == "VARCHAR":
+            comparisons.extend(
+                [("Contains", "contains"), ("Starts with", "starts with")]
+            )
+        elif self.dtype != "BOOLEAN":
+            comparisons.extend(
+                [
+                    ("Greater than", ">"),
+                    ("At least", ">="),
+                    ("Less than", "<"),
+                    ("At most", "<="),
+                    ("Between (inclusive)", "between"),
+                ]
+            )
+        comparisons.extend([("Is NULL", "is null"), ("Is not NULL", "is not null")])
+        with VerticalScroll():
+            yield Static(
+                f"Filter {self.column} · {self.dtype}",
+                markup=False,
+                classes="dialog-title",
+            )
+            yield Select(comparisons, value="=", allow_blank=False)
+            yield Input(
+                placeholder="YYYY-MM-DD" if self.dtype == "DATE" else "Value",
+                id="value",
+            )
+            yield Input(placeholder="Upper bound", id="upper")
+            with Horizontal():
+                yield Button("Cancel", id="cancel")
+                yield Button("Apply", id="apply", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#upper").display = False
+        self.query_one("#value").focus()
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        self.query_one("#value").display = event.value not in ("is null", "is not null")
+        self.query_one("#upper").display = event.value == "between"
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "value" and self.query_one("#upper").display:
+            self.query_one("#upper").focus()
+        else:
+            self._apply()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "apply":
+            self._apply()
+        else:
+            self.dismiss()
+
+    def _apply(self) -> None:
+        op = str(self.query_one(Select).value)
+        value = self.query_one("#value", Input)
+        upper = self.query_one("#upper", Input)
+        self.dismiss(
+            Filter(
+                self.column,
+                op,
+                value.value if value.display else None,
+                upper.value if upper.display else None,
+            )
+        )
+
+
+class ColumnsScreen(ModalScreen[tuple[str, ...] | None]):
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+
+    def __init__(self, columns: tuple[str, ...], hidden: tuple[str, ...]) -> None:
+        super().__init__(classes="data-dialog")
+        self.columns = columns
+        self.hidden = set(hidden)
+        self.matches: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Visible columns", classes="dialog-title")
+            yield Input(placeholder="Find a column")
+            yield SelectionList[str]()
+            yield Static(classes="dialog-hint")
+            with Horizontal():
+                yield Button("All", id="all")
+                yield Button("None", id="none")
+                yield Button("Cancel", id="cancel")
+                yield Button("Apply", variant="primary", id="apply-columns")
+
+    def on_mount(self) -> None:
+        self._show("")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._show(event.value.casefold())
+
+    def _show(self, search: str) -> None:
+        options = self.query_one(SelectionList)
+        self.matches = [c for c in self.columns if search in c.casefold()]
+        options.clear_options()
+        options.add_options([(Text(c), c, c not in self.hidden) for c in self.matches])
+        options.highlighted = 0 if self.matches else None
+        self._count()
+
+    def on_selection_list_selected_changed(self) -> None:
+        self.hidden.update(self.matches)
+        self.hidden.difference_update(self.query_one(SelectionList).selected)
+        self._count()
+
+    def _count(self) -> None:
+        count = len(self.columns) - len(self.hidden)
+        self.query_one(".dialog-hint", Static).update(
+            f"{count} of {len(self.columns)} visible · Space toggles"
+        )
+        self.query_one("#apply-columns").disabled = not count
+
+    def on_key(self, event: Key) -> None:
+        if event.key == "down" and self.query_one(Input).has_focus:
+            self.query_one(SelectionList).focus()
+            event.stop()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        options = self.query_one(SelectionList)
+        match event.button.id:
+            case "all":
+                options.select_all()
+            case "none":
+                options.deselect_all()
+            case "apply-columns":
+                self.dismiss(tuple(c for c in self.columns if c in self.hidden))
+            case _:
+                self.dismiss()
+
+
+class DataDetail(ModalScreen[None]):
+    BINDINGS = [("escape", "dismiss", "Close"), ("y", "copy", "Copy")]
+
+    def __init__(self, heading: str, value: str) -> None:
+        super().__init__(classes="data-dialog")
+        self.heading, self.value = heading, value
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.heading, markup=False, classes="dialog-title")
+            with VerticalScroll():
+                yield Static(self.value, id="detail-value", markup=False)
+            with Horizontal():
+                yield Button("Copy", id="copy")
+                yield Button("Close", id="close", variant="primary")
+
+    def action_copy(self) -> None:
+        self.app.copy_to_clipboard(self.value)
+        self.notify("Copied")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "copy":
+            self.action_copy()
+        else:
+            self.dismiss()

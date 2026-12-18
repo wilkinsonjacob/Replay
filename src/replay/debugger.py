@@ -1,3 +1,4 @@
+import csv
 import re
 from collections.abc import Iterable
 from dataclasses import replace
@@ -23,6 +24,7 @@ from replay.exceptions import (
     UnregisteredDatasetError,
     VerificationError,
 )
+from replay.exploration import DEFAULT_VIEW, Exploration, _quote
 from replay.metrics import Report, details, operator_profile, output_size, profiles
 from replay.models import DataPage, ExecutionResult, Operation, Stage, StageResult
 from replay.planner import Planner
@@ -315,6 +317,7 @@ class Debugger:
         *,
         page: int = 1,
         page_size: int = 100,
+        view: Exploration = DEFAULT_VIEW,
     ) -> DataPage:
         """Retrieve a page of rows from a materialized stage."""
         result = self.get_stage(stage_id)
@@ -325,23 +328,83 @@ class Debugger:
         if page_size < 1:
             raise ValueError("Page size must be positive")
 
-        total_pages = (result.row_count + page_size - 1) // page_size
+        try:
+            return self._page(result, page, page_size, view)
+        except duckdb.Error as exc:
+            raise InspectionError(f"Unable to explore stage {stage_id}: {exc}") from exc
 
+    def _page(
+        self, result: StageResult, page: int, page_size: int, view: Exploration
+    ) -> DataPage:
+        total = result.row_count
+        if view.filtered:
+            source, parameters = view.source(result)
+            total = self._engine.execute(
+                f"SELECT count(*) {source}", parameters
+            ).fetchall()[0][0]
+        total_pages = (total + page_size - 1) // page_size
         if page > max(1, total_pages):
             raise ValueError(f"Page {page} is out of range")
 
         offset = (page - 1) * page_size
-
-        rows = self.preview(stage_id, limit=page_size, offset=offset)
+        if view == DEFAULT_VIEW:
+            rows = self.preview(result.stage.id, limit=page_size, offset=offset)
+        else:
+            sql, parameters = view.query(result)
+            rows = tuple(
+                self._engine.execute(
+                    sql + " LIMIT ? OFFSET ?", [*parameters, page_size, offset]
+                ).fetchall()
+            )
 
         return DataPage(
-            stage_id=stage_id,
-            columns=result.columns,
+            stage_id=result.stage.id,
+            columns=result.columns if view == DEFAULT_VIEW else view.columns(result),
             rows=rows,
             page=page,
             page_size=page_size,
-            total_rows=result.row_count,
+            total_rows=total,
         )
+
+    def column_stats(self, stage_id: int, column: str, view: Exploration) -> str:
+        stage = self.get_stage(stage_id)
+        if column not in stage.columns:
+            raise ValueError(f"Unknown column: {column}")
+        key = _quote(column)
+        source, params = view.source(stage)
+        count, distinct, nulls, low, high = self._engine.execute(
+            f"SELECT count(*), count(DISTINCT {key}), count(*) - count({key}), "
+            f"min({key}), max({key}) {source}",
+            params,
+        ).fetchall()[0]
+        top = self._engine.execute(
+            f"SELECT {key}, count(*) {source} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10",
+            params,
+        ).fetchall()
+        lines = [
+            f"Rows: {count:,}    Distinct: {distinct:,}    Nulls: {nulls:,}",
+            f"Min: {low}    Max: {high}" if count > nulls else "No non-null values",
+            "\nMost frequent values",
+        ]
+        for value, n in top:
+            lines.append(
+                f"{'█' * round(12 * n / count):12} {n:>8,}   {'NULL' if value is None else value}"
+            )
+        return "\n".join(lines)
+
+    def export_csv(self, stage_id: int, view: Exploration, path: Path) -> None:
+        stage = self.get_stage(stage_id)
+        sql, params = view.query(stage)
+        with path.open("x", encoding="utf-8", newline="") as stream:
+            try:
+                writer = csv.writer(stream)
+                writer.writerow(view.columns(stage))
+                cursor = self._engine.execute(sql, params)
+                while rows := cursor.fetchmany(4096):
+                    writer.writerows(rows)
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
 
     def run(
         self,
