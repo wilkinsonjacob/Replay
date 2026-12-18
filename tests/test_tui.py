@@ -1359,6 +1359,7 @@ async def test_lazy_navigation(tui_debugger: Debugger) -> None:
         app.select_stage(len(snapshot.plan))
         await wait_for_stage(app, len(snapshot.plan))
         assert nav.selected_stage_id == len(snapshot.plan)
+        await pilot.press("3")
         assert app.query_one(MetricsView).previous == tui_debugger.get_stage(
             len(snapshot.plan) - 1
         )
@@ -1503,3 +1504,15 @@ async def test_skip_transient_stage(tui_debugger: Debugger) -> None:
             nav.highlighted = 2
             await wait_for_stage(app, 3)
             page.assert_called_once_with(3, page=1, page_size=100)
+
+
+@pytest.mark.asyncio
+async def test_stage_cache_lifetime(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        with patch.object(tui_debugger, "page", wraps=tui_debugger.page) as page:
+            app.select_stage(2)
+            app.select_stage(1)
+            assert page.call_count == 1
+            app.load_execution()
+            assert page.call_count == 2
