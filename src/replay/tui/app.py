@@ -54,7 +54,6 @@ class ReplayApp(App[None]):
         Binding("escape", "cancel_load", "Cancel", show=False),
         Binding("s", "focus_stages", "Stages"),
         Binding("slash", "find_stage(False)", "Find"),
-        Binding("ctrl+f", "find_column", "Find column", show=False),
         Binding("g", "find_stage(True)", "Jump", show=False),
         Binding("left_square_bracket", "step(-1)", "Previous stage", show=False),
         Binding("right_square_bracket", "step(1)", "Next stage", show=False),
@@ -544,12 +543,6 @@ class ReplayApp(App[None]):
             self.action_toggle_sidebar()
         elif inspecting:
             self.call_after_refresh(self._focus_inspector)
-
-    def action_find_column(self) -> None:
-        if self._active_tab == "data-tab":
-            if self.screen.has_class("narrow") and self.query_one("#sidebar").display:
-                self.action_toggle_sidebar()
-            self.query_one(DataView).find_column()
 
     def action_find_stage(self, number: bool) -> None:
         result = self._debugger.result if self._debugger else None

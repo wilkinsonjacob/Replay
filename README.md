@@ -19,7 +19,7 @@ Use the up and down arrows in the pipeline to move between stages. The stage hea
 | **3** | Check performance, join matches, filters, groups and column profiles |
 | **4** | See which columns appeared, disappeared or changed type |
 
-Press **/** to search stages, including folded groups, or **g** to jump by number. Use **Home** and **End** in the pipeline to reach the first and last stages. **Enter** focuses the inspector. In Data, **Ctrl+F** finds a column and **Enter** opens the selected row as a vertical record.
+Press **/** to search stages, including folded groups, or **g** to jump by number. Use **Home** and **End** in the pipeline to reach the first and last stages. **Enter** focuses the inspector.
 
 Use **[** and **]** to step between stages without leaving the inspector. Returning to a stage restores its tab, page, cursor and scroll position for this execution. **Esc** closes a dialog, cancels a load or returns to the pipeline. Press **f** to toggle the sidebar, **s** to focus the pipeline, **?** for help or **q** to quit.
 

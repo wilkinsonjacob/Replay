@@ -1574,7 +1574,10 @@ async def test_restore_wide_scroll(tui_debugger: Debugger) -> None:
         app.select_stage(len(result.plan))
         await pilot.pause()
         table = app.query_one("#data-table", DataTable)
-        table.move_cursor(row=30, column=33)
+        assert table.cursor_type == "row"
+        table.move_cursor(row=30)
+        await pilot.pause()
+        table.scroll_to(x=100, animate=False)
         await pilot.pause()
         offset = table.scroll_offset
         assert offset.x > 0 and offset.y > 0
@@ -1582,7 +1585,7 @@ async def test_restore_wide_scroll(tui_debugger: Debugger) -> None:
         await pilot.pause()
         app.select_stage(len(result.plan))
         await pilot.pause()
-        assert table.cursor_coordinate == (30, 33)
+        assert table.cursor_row == 30
         assert table.scroll_offset == offset
 
 
@@ -1605,21 +1608,6 @@ async def test_stage_positions(tui_debugger: Debugger) -> None:
         await pilot.pause()
         page = app.query_one(DataView).current_page
         assert page and page.page == 1 and table.cursor_coordinate == (0, 0)
-
-
-@pytest.mark.asyncio
-async def test_column_and_record(tui_debugger: Debugger) -> None:
-    app = ReplayApp(tui_debugger)
-    async with app.run_test() as pilot:
-        await pilot.press("ctrl+f", *"pass", "enter")
-        table = app.query_one("#data-table", DataTable)
-        assert table.has_focus and table.cursor_column == 2
-        await pilot.press("down", "enter")
-        content = str(app.screen.query_one("#record", Static).content)
-        assert "passengers" in content and "flight_id" in content
-        assert str(table.get_cell_at(table.cursor_coordinate)) in content
-        await pilot.press("escape")
-        assert table.has_focus and table.cursor_row == 1
 
 
 @pytest.mark.asyncio

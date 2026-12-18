@@ -62,8 +62,6 @@ class HelpScreen(ModalScreen[None]):
                 "\n"
                 "INSPECTOR\n"
                 "  1         Data rows at this stage\n"
-                "  Ctrl+F    Find a column in Data\n"
-                "  Enter     Inspect the selected data row\n"
                 "  2         SQL with changed lines highlighted\n"
                 "  3         Row changes, timing and diagnostics\n"
                 "  4         Added, removed and retyped columns\n"
