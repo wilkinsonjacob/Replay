@@ -1564,6 +1564,18 @@ async def test_narrow_stage_picker(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
+async def test_find_stage(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        await pilot.press("slash", *"airports", "enter")
+        await wait_for_stage(app, 2)
+        await pilot.press("g", "9", "enter", "escape")
+        assert app.selected_stage_id == 2
+        await pilot.press("g", "4", "enter")
+        await wait_for_stage(app, 4)
+
+
+@pytest.mark.asyncio
 async def test_inspector_navigation(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     async with app.run_test() as pilot:

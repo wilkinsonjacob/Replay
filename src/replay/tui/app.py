@@ -13,6 +13,7 @@ from replay.debugger import Debugger
 from replay.exceptions import ReplayError
 from replay.models import Operation
 from replay.tui.screens import HelpScreen
+from replay.tui.screens.find import FindScreen
 from replay.tui.screens.settings import Settings, SettingsScreen
 from replay.tui.widgets import (
     DataView,
@@ -33,6 +34,8 @@ class ReplayApp(App[None]):
     BINDINGS = [
         Binding("escape", "cancel_load", "Cancel", show=False),
         Binding("s", "focus_stages", "Stages"),
+        Binding("slash", "find_stage(False)", "Find"),
+        Binding("g", "find_stage(True)", "Jump", show=False),
         Binding("left_square_bracket", "step(-1)", "Previous stage", show=False),
         Binding("right_square_bracket", "step(1)", "Next stage", show=False),
         Binding("f", "toggle_sidebar", "Sidebar"),
@@ -479,6 +482,24 @@ class ReplayApp(App[None]):
             self.action_toggle_sidebar()
         elif inspecting:
             self.call_after_refresh(self._focus_inspector)
+
+    def action_find_stage(self, number: bool) -> None:
+        result = self._debugger.result if self._debugger else None
+        if not result:
+            return
+        navigator = self.query_one(StageNavigator)
+        choices = {
+            stage.id: f"{stage.id:02d}  {navigator.stage_title(stage.id)}  "
+            f"{stage.operation.value}  {stage.scope or stage.cte_name or ''}"
+            for stage in result.plan
+        }
+
+        def jump(stage_id: int | None) -> None:
+            if stage_id is not None:
+                navigator.reveal(stage_id)
+
+        prompt = "Stage number" if number else "Find stage, operation, table or CTE"
+        self.push_screen(FindScreen(prompt, choices, number=number), jump)
 
     def action_step(self, delta: int) -> None:
         navigator = self.query_one(StageNavigator)
