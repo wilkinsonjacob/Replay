@@ -33,6 +33,7 @@ class Stage:
 
     @property
     def starts_branch(self) -> bool:
+        """Return whether this stage begins a new branch."""
         return self.operation in (
             Operation.SCAN,
             Operation.SEED,
@@ -75,16 +76,20 @@ class DataPage:
 
     @property
     def total_pages(self) -> int:
+        """Return the total number of pages."""
         return (self.total_rows + self.page_size - 1) // self.page_size
 
     @property
     def has_next(self) -> bool:
+        """Return whether a following page exists."""
         return self.page < self.total_pages
 
     @property
     def has_previous(self) -> bool:
+        """Return whether a preceding page exists."""
         return self.page > 1
 
     @property
     def offset(self) -> int:
+        """Return the zero-based row offset for this page."""
         return (self.page - 1) * self.page_size

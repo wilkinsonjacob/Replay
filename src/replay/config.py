@@ -33,6 +33,7 @@ class ReplayConfig:
     tables: Mapping[str, TableSettings]
 
     def teradata_config(self) -> TeradataConfig:
+        """Build a TeradataConfig from the connection settings."""
         if "secret_name" in self.connection:
             return TeradataConfig.from_secret(
                 host=self.connection.get("host"),
@@ -51,6 +52,7 @@ class ReplayConfig:
     def request(
         self, table: TableReference, settings: TableSettings | None = None
     ) -> ExtractionRequest:
+        """Build an ExtractionRequest for a table using configured or explicit settings."""
         rule = settings or self.tables.get(table.qualified_name.lower())
         if rule is None:
             raise ConfigError(f"Missing extraction rule for {table.qualified_name}")
@@ -70,6 +72,7 @@ class ReplayConfig:
 def _section(
     value: object, name: str, allowed: set[str] | None = None
 ) -> dict[str, object]:
+    """Validate a config mapping and its allowed keys."""
     if not isinstance(value, dict):
         raise ConfigError(f"Expected a table for {name}")
     if allowed is not None and (unknown := set(value) - allowed):
@@ -78,18 +81,44 @@ def _section(
 
 
 def _text(value: object, name: str) -> str:
+    """Validate that a value is a non-empty string."""
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{name} requires a nonempty string")
     return value
 
 
 def _day(value: object) -> date:
+    """Parse a date or ISO YYYY-MM-DD string."""
     if type(value) is date:
         return value
     try:
         return date.fromisoformat(_text(value, "date"))
     except ValueError:
         raise ConfigError("Expected a date in YYYY-MM-DD format") from None
+
+
+def _parse_tables(raw_tables: object) -> dict[str, TableSettings]:
+    """Parse and validate the [tables] configuration section."""
+    tables: dict[str, TableSettings] = {}
+    for name, raw in _section(raw_tables, "tables").items():
+        if not name.strip() or name.lower() in tables:
+            raise ConfigError(f"Invalid or duplicate table: {name}")
+        rule = _section(raw, name, {"date_column", "predicate", "full_table"})
+        full = rule.get("full_table", False)
+        if not isinstance(full, bool):
+            raise ConfigError(f"{name}.full_table requires a boolean")
+        column = (
+            _text(rule["date_column"], "date_column") if "date_column" in rule else None
+        )
+        predicate = (
+            _text(rule["predicate"], "predicate") if "predicate" in rule else None
+        )
+        if predicate:
+            validate_predicate(predicate)
+        if full == bool(column or predicate):
+            raise ConfigError(f"{name} requires either filters or full_table=true")
+        tables[name.lower()] = TableSettings(column, predicate, full)
+    return tables
 
 
 def load_config(
@@ -148,23 +177,5 @@ def load_config(
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
 
-    tables: dict[str, TableSettings] = {}
-    for name, raw in _section(data.get("tables", {}), "tables").items():
-        if not name.strip() or name.lower() in tables:
-            raise ConfigError(f"Invalid or duplicate table: {name}")
-        rule = _section(raw, name, {"date_column", "predicate", "full_table"})
-        full = rule.get("full_table", False)
-        if not isinstance(full, bool):
-            raise ConfigError(f"{name}.full_table requires a boolean")
-        column = (
-            _text(rule["date_column"], "date_column") if "date_column" in rule else None
-        )
-        predicate = (
-            _text(rule["predicate"], "predicate") if "predicate" in rule else None
-        )
-        if predicate:
-            validate_predicate(predicate)
-        if full == bool(column or predicate):
-            raise ConfigError(f"{name} requires either filters or full_table=true")
-        tables[name.lower()] = TableSettings(column, predicate, full)
+    tables = _parse_tables(data.get("tables", {}))
     return ReplayConfig(connection, limits, window, tables)

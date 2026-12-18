@@ -13,8 +13,16 @@ import duckdb
 
 from replay.connectors import ExtractionResult, TableReference
 
+_IDENTIFIER_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+
+
+def _valid_identifier(value: object) -> bool:
+    """Return whether value is a valid unquoted SQL identifier."""
+    return isinstance(value, str) and bool(_IDENTIFIER_RE.fullmatch(value))
+
 
 def check_destination(path: Path) -> None:
+    """Ensure the snapshot destination does not exist and its parent is a directory."""
     if os.path.lexists(path):
         raise ValueError(f"Snapshot destination already exists: {path}")
     if not path.parent.is_dir():
@@ -89,15 +97,8 @@ def load_snapshot(path: Path) -> tuple[ExtractionResult, ...]:
         columns = entry.get("columns")
         rows, size = entry.get("rows"), entry.get("bytes")
         if (
-            not isinstance(name, str)
-            or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name)
-            or (
-                schema is not None
-                and (
-                    not isinstance(schema, str)
-                    or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema)
-                )
-            )
+            not _valid_identifier(name)
+            or (schema is not None and not _valid_identifier(schema))
             or not isinstance(columns, list)
             or not all(isinstance(c, str) for c in columns)
             or type(rows) is not int

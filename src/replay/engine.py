@@ -21,6 +21,7 @@ class Engine:
         threads: int | None = None,
         spill_dir: Path | None = None,
     ) -> None:
+        """Initialize an in-memory DuckDB engine with optional spill and Parquet staging."""
         config: dict[str, str | bool | int | float | list[str]] = {}
         if threads is not None:
             if threads < 1:
@@ -58,6 +59,7 @@ class Engine:
         self._connection.interrupt()
 
     def close(self) -> None:
+        """Close the DuckDB connection and clean up temporary directories."""
         try:
             self._connection.close()
         finally:
@@ -67,6 +69,7 @@ class Engine:
                 self._spill.cleanup()
 
     def __enter__(self) -> Self:
+        """Enter the engine context manager."""
         return self
 
     def __exit__(
@@ -75,14 +78,17 @@ class Engine:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        """Exit the engine context manager and close resources."""
         self.close()
 
     def execute(
         self, sql: str, parameters: list[Any] | None = None
     ) -> duckdb.DuckDBPyConnection:
+        """Execute a SQL statement with optional parameters."""
         return self._connection.execute(sql, parameters)
 
     def register(self, name: str, path: str | Path) -> None:
+        """Load a CSV or Parquet file into a DuckDB table."""
         path = Path(path)
 
         if not path.is_file():
@@ -110,6 +116,7 @@ class Engine:
         )
 
     def materialize(self, name: str, sql: str) -> None:
+        """Materialize a stage query as a Parquet-backed view or temp table."""
         self._validate_identifier(name)
         if self._stage_dir and self._write_parquet(
             name, sql, Path(self._stage_dir.name)
@@ -118,9 +125,11 @@ class Engine:
         self._bounded(f'CREATE TEMP TABLE "{name}" AS {sql}')
 
     def is_parquet(self, name: str) -> bool:
+        """Return whether a materialized stage is backed by a Parquet file."""
         return name in self._files
 
     def _write_parquet(self, name: str, sql: str, directory: Path) -> bool:
+        """Write a stage to Parquet and expose it as a temp view when types allow."""
         # Inspect the bound schema without executing the stage. Keep types without
         # a lossless Parquet mapping in DuckDB instead of silently changing them.
         columns = self.execute(f"DESCRIBE SELECT * FROM ({sql}) AS source").fetchall()
@@ -168,8 +177,8 @@ class Engine:
         return True
 
     def _bounded(self, command: str) -> None:
-        sql = command
-        if not re.search(r"\bWITH\s+RECURSIVE\b", sql, re.IGNORECASE):
+        """Execute a command, interrupting recursive queries after 60 seconds."""
+        if not re.search(r"\bWITH\s+RECURSIVE\b", command, re.IGNORECASE):
             self.execute(command)
             return
         # Bound a non-terminating recursive query without altering its results.
@@ -198,6 +207,7 @@ class Engine:
         return sum(int(batch.nbytes) for batch in batches)
 
     def count(self, name: str) -> int:
+        """Return the row count of a table or view."""
         self._validate_identifier(name)
 
         result = self.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()
@@ -208,9 +218,11 @@ class Engine:
         return int(result[0])
 
     def columns(self, name: str) -> list[str]:
+        """Return the column names of a table or view."""
         return [column_name for column_name, _ in self.schema(name)]
 
     def schema(self, name: str) -> list[tuple[str, str]]:
+        """Return (column_name, column_type) pairs for a table or view."""
         self._validate_identifier(name)
 
         result = self.execute(f'DESCRIBE SELECT * FROM "{name}"').fetchall()
@@ -218,6 +230,7 @@ class Engine:
         return [(column[0], column[1]) for column in result]
 
     def equivalent(self, left: str, right: str) -> bool:
+        """Return whether two tables have identical schemas and multiset rows."""
         self._validate_identifier(left)
         self._validate_identifier(right)
 
@@ -262,6 +275,7 @@ class Engine:
     def preview(
         self, name: str, *, limit: int = 100, offset: int = 0, ordered: bool = False
     ) -> list[tuple[Any, ...]]:
+        """Return a page of rows from a table or view."""
         self._validate_identifier(name)
 
         if limit <= 0:
@@ -313,5 +327,6 @@ class Engine:
 
     @staticmethod
     def _validate_identifier(name: str) -> None:
+        """Validate that an identifier matches the allowed unquoted pattern."""
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name):
             raise ValueError(f"Invalid table name: {name!r}")
