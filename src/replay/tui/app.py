@@ -1,13 +1,24 @@
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.coordinate import Coordinate
 from textual.events import Resize
+from textual.geometry import Offset
 from textual.timer import Timer
-from textual.widgets import Footer, Header, OptionList, Static, TabbedContent, TabPane
+from textual.widgets import (
+    DataTable,
+    Footer,
+    Header,
+    OptionList,
+    Static,
+    TabbedContent,
+    TabPane,
+)
 
 from replay.debugger import Debugger
 from replay.exceptions import ReplayError
@@ -22,6 +33,14 @@ from replay.tui.widgets import (
     SQLView,
     StageNavigator,
 )
+
+
+@dataclass
+class StagePosition:
+    tab: str
+    page: int = 1
+    offsets: dict[str, Offset] = field(default_factory=dict)
+    cursors: dict[str, Coordinate] = field(default_factory=dict)
 
 
 class ReplayApp(App[None]):
@@ -75,6 +94,7 @@ class ReplayApp(App[None]):
         self._selected_stage_id: int | None = None
         self._operation: Operation | None = None
         self._tab_loaders: dict[str, Callable[[], None]] = {}
+        self._positions: dict[int, StagePosition] = {}
 
     @property
     def page_size(self) -> int:
@@ -132,6 +152,7 @@ class ReplayApp(App[None]):
 
     def load_execution(self) -> None:
         """Load the debugger's most recent execution."""
+        self._positions.clear()
         navigator = self.query_one(StageNavigator)
         self._selected_stage_id = None
         if self._debugger is None:
@@ -285,15 +306,17 @@ class ReplayApp(App[None]):
         )
         result = debugger.result
         assert result is not None
+        position = self._positions.get(stage_id)
         page = debugger.page(
             stage_id,
-            page=1,
+            page=position.page if position else 1,
             page_size=self._page_size,
         )
         schema = debugger.schema(stage_id)
         previous_schema = debugger.schema(previous.stage.id) if previous else None
 
         def display() -> None:
+            self._save_position()
             self._selected_stage_id = stage_id
             navigator = self.query_one(StageNavigator)
             # Rebuilding the list posts highlight events that can otherwise
@@ -341,6 +364,8 @@ class ReplayApp(App[None]):
                     schema, previous_schema
                 ),
             }
+            if position and position.tab != self._active_tab:
+                self._show_tab(position.tab)
             self._load_active_tab()
             self._update_status()
 
@@ -468,9 +493,45 @@ class ReplayApp(App[None]):
             content.append("    " + hint, style="dim")
         status.update(content)
 
+    def _save_position(self) -> None:
+        stage_id = self._selected_stage_id
+        if stage_id is None:
+            return
+        position = self._positions.setdefault(stage_id, StagePosition(self._active_tab))
+        position.tab = self._active_tab
+        page = self.query_one(DataView).current_page
+        if page and page.stage_id == stage_id:
+            position.page = page.page
+        for tab in ("data-tab", "sql-tab", "metrics-tab", "schema-tab"):
+            if tab in self._tab_loaders:
+                continue
+            panel = self.query_one(f"#{tab}").query_one(
+                "DataTable, SQLView, MetricsView"
+            )
+            position.offsets[tab] = panel.scroll_offset
+            if isinstance(panel, DataTable):
+                position.cursors[tab] = panel.cursor_coordinate
+
     def _load_active_tab(self) -> None:
-        if load := self._tab_loaders.pop(self._active_tab, None):
+        tab = self._active_tab
+        if load := self._tab_loaders.pop(tab, None):
             load()
+            stage_id = self._selected_stage_id
+            position = self._positions.get(stage_id) if stage_id is not None else None
+            if not position or tab not in position.offsets:
+                return
+            panel = self.query_one(f"#{tab}").query_one(
+                "DataTable, SQLView, MetricsView"
+            )
+            if isinstance(panel, DataTable):
+                panel.cursor_coordinate = position.cursors[tab]
+            offset = position.offsets[tab]
+
+            def restore() -> None:
+                if self._selected_stage_id == stage_id and self._active_tab == tab:
+                    panel.scroll_to(*offset, animate=False, force=True)
+
+            self.call_after_refresh(restore)
 
     def on_tabbed_content_tab_activated(self) -> None:
         self._load_active_tab()

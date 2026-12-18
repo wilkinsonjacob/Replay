@@ -1564,6 +1564,50 @@ async def test_narrow_stage_picker(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
+async def test_restore_wide_scroll(tui_debugger: Debugger) -> None:
+    columns = ", ".join(f"a.flight_id AS field_{i}" for i in range(40))
+    result = tui_debugger.run(
+        f"SELECT {columns} FROM flights a JOIN flights b ON 1 = 1"
+    )
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        app.select_stage(len(result.plan))
+        await pilot.pause()
+        table = app.query_one("#data-table", DataTable)
+        table.move_cursor(row=30, column=33)
+        await pilot.pause()
+        offset = table.scroll_offset
+        assert offset.x > 0 and offset.y > 0
+        app.select_stage(1)
+        await pilot.pause()
+        app.select_stage(len(result.plan))
+        await pilot.pause()
+        assert table.cursor_coordinate == (30, 33)
+        assert table.scroll_offset == offset
+
+
+@pytest.mark.asyncio
+async def test_stage_positions(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger, page_size=3)
+    async with app.run_test() as pilot:
+        app.load_page(2)
+        table = app.query_one("#data-table", DataTable)
+        table.move_cursor(row=1, column=2)
+        await pilot.press("2", "right_square_bracket")
+        await wait_for_stage(app, 2)
+        await pilot.press("1", "left_square_bracket")
+        await wait_for_stage(app, 1)
+        assert app.query_one(TabbedContent).active == "sql-tab"
+        await pilot.press("1")
+        page = app.query_one(DataView).current_page
+        assert page and page.page == 2 and table.cursor_coordinate == (1, 2)
+        app.load_execution()
+        await pilot.pause()
+        page = app.query_one(DataView).current_page
+        assert page and page.page == 1 and table.cursor_coordinate == (0, 0)
+
+
+@pytest.mark.asyncio
 async def test_column_and_record(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     async with app.run_test() as pilot:
