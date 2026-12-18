@@ -65,6 +65,7 @@ class HelpScreen(ModalScreen[None]):
                 "  n         Next page\n"
                 "\n"
                 "APPLICATION\n"
+                "  ,         Settings for next launch\n"
                 "  ?         Keyboard shortcuts\n"
                 "  q         Quit",
                 markup=False,

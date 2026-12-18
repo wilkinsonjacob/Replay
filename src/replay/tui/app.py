@@ -13,6 +13,7 @@ from replay.debugger import Debugger
 from replay.exceptions import ReplayError
 from replay.models import Operation
 from replay.tui.screens import HelpScreen
+from replay.tui.screens.settings import Settings, SettingsScreen
 from replay.tui.widgets import (
     DataView,
     MetricsView,
@@ -40,6 +41,7 @@ class ReplayApp(App[None]):
         Binding("p", "previous_page", "Previous page", show=False),
         Binding("n", "next_page", "Next page", show=False),
         Binding("?", "show_help", "Help"),
+        Binding("comma", "settings", "Settings"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -47,9 +49,12 @@ class ReplayApp(App[None]):
         self,
         debugger: Debugger | None = None,
         *,
-        page_size: int = 100,
+        page_size: int | None = None,
     ) -> None:
         super().__init__()
+        self._preferences = Settings.load()
+        if page_size is None:
+            page_size = self._preferences.page_size
         if page_size <= 0:
             raise ValueError("Page size must be positive")
         self._executor = ThreadPoolExecutor(max_workers=1)
@@ -85,7 +90,7 @@ class ReplayApp(App[None]):
                 yield StageNavigator(id="stage-list")
             with Vertical(id="main"):
                 yield Static("No stage selected", id="stage-title")
-                with TabbedContent(id="inspector"):
+                with TabbedContent(id="inspector", initial=self._preferences.startup):
                     with TabPane("1 Data", id="data-tab"):
                         yield DataView(id="data-view")
                     with TabPane("2 SQL", id="sql-tab"):
@@ -99,6 +104,8 @@ class ReplayApp(App[None]):
         yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
+        if self._preferences.theme in self.available_themes:
+            self.theme = self._preferences.theme
         self.load_execution()
         self.query_one(StageNavigator).focus()
 
@@ -107,6 +114,11 @@ class ReplayApp(App[None]):
             return
         self.screen.set_class(event.size.width < 96, "compact")
         narrow = event.size.width < 68
+        if width := self._preferences.sidebar_width:
+            styles = self.query_one("#sidebar").styles
+            styles.width = None if narrow else width
+            styles.min_width = None if narrow else 25
+            styles.max_width = None if narrow else 44
         if self.screen.has_class("narrow") != narrow:
             self.screen.set_class(narrow, "narrow")
             self.query_one("#sidebar").display = not narrow
@@ -503,6 +515,9 @@ class ReplayApp(App[None]):
 
     def action_show_help(self) -> None:
         self.push_screen(HelpScreen())
+
+    def action_settings(self) -> None:
+        self.push_screen(SettingsScreen())
 
     def action_previous_page(self) -> None:
         if self._active_tab == "data-tab":

@@ -284,14 +284,14 @@ def debug(
         ),
     ] = None,
     page_size: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--page-size",
             min=1,
             rich_help_panel="Debugger",
-            help="Number of rows displayed per page.",
+            help="Rows per page for this run (defaults to saved settings or 100).",
         ),
-    ] = 100,
+    ] = None,
     parquet_stages: Annotated[
         bool,
         typer.Option(

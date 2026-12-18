@@ -21,6 +21,8 @@ Use the up and down arrows in the pipeline to move between stages. The stage hea
 
 Press **f** to hide or show the sidebar and **s** to focus the pipeline. In narrow terminals, choose a stage with the arrow keys and press **Enter** to return. Press **?** for more shortcuts or **q** to quit.
 
+Press **,** to open Settings. Choose rows per page, sidebar width (25–44 columns or blank for automatic), theme and startup tab. **Save** writes your defaults to `settings.json` in Replay's per-user configuration directory for the next launch. **Esc** cancels. `--page-size` overrides the saved page size for one run without changing it.
+
 ## Explore larger queries
 
 For a self-contained 50-stage investigation of airline recovery costs, run

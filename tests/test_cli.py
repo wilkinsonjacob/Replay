@@ -529,7 +529,7 @@ def test_cli_default_page_size(
 
         assert result.exit_code == 0
 
-        assert tui.call_args.kwargs["page_size"] == 100
+        assert tui.call_args.kwargs["page_size"] is None
 
 
 def test_cli_custom_page_size(

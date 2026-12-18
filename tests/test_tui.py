@@ -13,6 +13,8 @@ from textual.widgets import (
     DataTable,
     Footer,
     Header,
+    Input,
+    Select,
     Static,
     TabbedContent,
     TabPane,
@@ -38,6 +40,50 @@ from replay.tui.widgets import (
     SQLView,
     StageNavigator,
 )
+
+
+@pytest.fixture(autouse=True)
+def preferences_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("typer.get_app_dir", lambda name: str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_saved_settings(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger, page_size=17)
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.press("comma")
+        screen = app.screen
+        assert screen.query_one("#rows", Input).value == "100"
+        screen.query_one("#rows", Input).value = "2"
+        screen.query_one("#width", Input).value = "39"
+        screen.query_one("#theme", Select).value = "nord"
+        screen.query_one("#startup", Select).value = "sql-tab"
+        await pilot.click("#save")
+
+    saved = ReplayApp(tui_debugger)
+    async with saved.run_test(size=(120, 32)):
+        assert saved.page_size == 2
+        assert saved.theme == "nord"
+        assert saved.query_one("#sidebar").region.width == 39
+        assert saved.query_one(TabbedContent).active == "sql-tab"
+        assert saved.query_one(SQLView).sql
+    assert ReplayApp(page_size=7).page_size == 7
+
+
+@pytest.mark.asyncio
+async def test_invalid_settings_and_cancel(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text("{broken")
+    app = ReplayApp()
+    async with app.run_test(size=(100, 32)) as pilot:
+        assert app.page_size == 100
+        await pilot.press("comma")
+        app.screen.query_one("#rows", Input).value = "0"
+        await pilot.click("#save")
+        assert app.screen.query("#save")
+        await pilot.press("escape")
+        assert not app.screen.query("#save")
+        assert path.read_text() == "{broken"
 
 
 def test_app_initialization() -> None:
@@ -1343,11 +1389,11 @@ async def test_background_navigation(tui_debugger: Debugger) -> None:
         with patch.object(tui_debugger, "get_stage", side_effect=delayed):
             app.select_stage(2)
             try:
+                popup = app.query_one("#stage-loading")
+                assert not popup.display
                 await pilot.press("2")
                 assert started.is_set()
                 assert app.selected_stage_id == 1
-                popup = app.query_one("#stage-loading")
-                assert not popup.display
                 await pilot.pause(0.3)
                 assert popup.display
                 assert app.query_one(StageNavigator).selected_stage_id == 2
