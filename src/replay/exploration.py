@@ -7,6 +7,7 @@ from replay.models import Operation, StageResult
 
 
 def _quote(name: str) -> str:
+    """Quote a SQL identifier with double quotes."""
     return '"' + name.replace('"', '""') + '"'
 
 
@@ -18,6 +19,7 @@ class Filter:
     upper: object = None
 
     def predicate(self, parameters: list[Any]) -> str:
+        """Build a parameterized SQL predicate and append bound values."""
         key = _quote(self.column)
         if self.op in ("is null", "is not null"):
             return f"{key} {self.op}"
@@ -36,6 +38,7 @@ class Filter:
         return f"{key} {self.op} {bound}"
 
     def __str__(self) -> str:
+        """Format the filter as a human-readable condition."""
         label = f"{self.column} {self.op}"
         if self.value is not None:
             label += f" {self.value}"
@@ -57,9 +60,11 @@ class Exploration:
 
     @property
     def filtered(self) -> bool:
+        """Return whether any search, filter, or active follow is set."""
         return bool(self.search or self.filters or (self.follow and not self.paused))
 
     def columns(self, stage: StageResult) -> tuple[str, ...]:
+        """Return visible columns with pinned columns ordered first."""
         columns = self.pinned + tuple(
             c for c in stage.columns if c not in self.pinned and c not in self.hidden
         )
@@ -68,6 +73,7 @@ class Exploration:
         return columns
 
     def source(self, stage: StageResult) -> tuple[str, list[Any]]:
+        """Build the FROM and WHERE clauses with bound parameters."""
         params: list[Any] = []
         conditions = []
         if self.search:
@@ -89,6 +95,7 @@ class Exploration:
         return source, params
 
     def query(self, stage: StageResult) -> tuple[str, list[Any]]:
+        """Build the SELECT query and bound parameters for the stage."""
         source, params = self.source(stage)
         columns = ", ".join(map(_quote, self.columns(stage)))
         sql = f"SELECT {columns} {source}"

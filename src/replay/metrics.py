@@ -10,25 +10,69 @@ from replay.models import Operation, StageResult
 
 Report = tuple[tuple[str, str], ...]
 
+_OPERATOR_NAMES = {
+    "SEQ_SCAN": "Sequential scan",
+    "READ_PARQUET": "Read Parquet",
+    "CTE": "Build CTE",
+    "CTE_SCAN": "Read CTE",
+    "PROJECTION": "Select columns",
+    "HASH_GROUP_BY": "Group rows",
+    "PERFECT_HASH_GROUP_BY": "Group rows",
+    "ORDER_BY": "Sort",
+    "WINDOW": "Window function",
+}
+
+_OPERATOR_DETAIL_KEYS = {
+    "Table",
+    "Join Type",
+    "Conditions",
+    "Filters",
+    "Groups",
+    "Aggregates",
+    "Order By",
+    "Projections",
+}
+
+_NUMERIC_TYPES = (
+    "INT",
+    "UINT",
+    "BIGINT",
+    "SMALLINT",
+    "TINYINT",
+    "HUGEINT",
+    "UBIGINT",
+    "USMALLINT",
+    "UTINYINT",
+    "UHUGEINT",
+    "DOUBLE",
+    "FLOAT",
+    "DECIMAL",
+)
+
 
 def percent(value: float, total: float) -> str:
+    """Format a ratio as a percentage string, or N/A when total is zero."""
     return f"{value / total:.2%}" if total else "N/A"
 
 
 def _quote(name: str) -> str:
+    """Quote a SQL identifier with double quotes."""
     return '"' + name.replace('"', '""') + '"'
 
 
 def _row(engine: Engine, sql: str) -> tuple[Any, ...]:
+    """Execute a SQL query expected to return a single row."""
     (result,) = engine.execute(sql).fetchall()
     return result
 
 
 def _sql(query: exp.Expr) -> str:
+    """Render a sqlglot expression as DuckDB SQL."""
     return query.sql(dialect="duckdb")
 
 
 def _filters(engine: Engine, query: exp.Select, rows: int) -> Report:
+    """Measure row counts after each conjunctive WHERE condition."""
     where = query.args["where"].this
     terms = list(where.flatten()) if isinstance(where, exp.And) else [where]
     report = [("", "Filters in written order"), ("Starting rows", f"{rows:,}")]
@@ -48,6 +92,7 @@ def _filters(engine: Engine, query: exp.Select, rows: int) -> Report:
 
 
 def _groups(engine: Engine, query: exp.Select, rows: int) -> Report:
+    """Summarize group size distribution for an aggregate stage."""
     # Preserve SELECT aliases and positional GROUP BY expressions.
     query.append("expressions", exp.Count(this=exp.Star()))
     cols = ", ".join(f"v{i}" for i in range(len(query.expressions) - 1))
@@ -74,7 +119,29 @@ def _groups(engine: Engine, query: exp.Select, rows: int) -> Report:
     )
 
 
+def _right_equality_keys(condition: exp.Expr, alias: str) -> list[str]:
+    """Return quoted right-side key columns when condition is all qualified equalities."""
+    terms = list(condition.flatten()) if isinstance(condition, exp.And) else [condition]
+    keys: list[str] = []
+    for term in terms:
+        if not isinstance(term, exp.EQ):
+            return []
+        sides = (term.this, term.expression)
+        if not all(isinstance(c, exp.Column) for c in sides):
+            return []
+        candidates = [
+            c
+            for c in sides
+            if isinstance(c, exp.Column) and c.table.lower() == alias.lower()
+        ]
+        if len(candidates) != 1:
+            return []
+        keys.append(_quote(candidates[0].name))
+    return keys
+
+
 def _join(engine: Engine, query: exp.Select, left: int, output: int) -> Report:
+    """Compute match rates, fanout, key duplicates, and cardinality for a join."""
     join = query.args["joins"][-1]
     table = join.this
     alias = table.alias_or_name
@@ -104,22 +171,8 @@ def _join(engine: Engine, query: exp.Select, left: int, output: int) -> Report:
         ("Fanout rows", f"{pairs - matched:,}"),
     ]
     # Group the physical right-side keys only for direct equality predicates.
-    condition = join.args["on"]
-    terms = list(condition.flatten()) if isinstance(condition, exp.And) else [condition]
-    keys: list[str] = []
-    for term in terms:
-        if not isinstance(term, exp.EQ):
-            break
-        sides = (term.this, term.expression)
-        candidates = [
-            c
-            for c in sides
-            if isinstance(c, exp.Column) and c.table.lower() == alias.lower()
-        ]
-        if len(candidates) != 1 or not all(isinstance(c, exp.Column) for c in sides):
-            break
-        keys.append(_quote(candidates[0].name))
-    if len(keys) == len(terms):
+    keys = _right_equality_keys(join.args["on"], alias)
+    if keys:
         nonnull = " AND ".join(f"{k} IS NOT NULL" for k in keys)
         duplicates = _row(
             engine,
@@ -168,21 +221,23 @@ def _join(engine: Engine, query: exp.Select, left: int, output: int) -> Report:
 def details(
     engine: Engine, current: StageResult, previous: StageResult | None
 ) -> Report:
+    """Return operation-specific diagnostics for a stage."""
     stage = current.stage
     query = sqlglot.parse_one(stage.sql, read="duckdb")
-    report: Report = ()
-    if previous and isinstance(query, exp.Select):
-        rows = previous.row_count
-        if stage.operation == Operation.FILTER:
-            report = _filters(engine, query, rows)
-        elif stage.operation == Operation.AGGREGATE:
-            report = _groups(engine, query, rows)
-        elif stage.operation == Operation.JOIN:
-            report = _join(engine, query, rows, current.row_count)
-    return report
+    if not previous or not isinstance(query, exp.Select):
+        return ()
+    rows = previous.row_count
+    if stage.operation == Operation.FILTER:
+        return _filters(engine, query, rows)
+    if stage.operation == Operation.AGGREGATE:
+        return _groups(engine, query, rows)
+    if stage.operation == Operation.JOIN:
+        return _join(engine, query, rows, current.row_count)
+    return ()
 
 
 def _duration(seconds: float) -> str:
+    """Format a duration in seconds into human-readable units."""
     if seconds >= 1:
         return f"{seconds:,.2f} s"
     if seconds >= 0.001:
@@ -216,21 +271,10 @@ def operator_profile(engine: Engine, current: StageResult) -> Report:
     report.append(("", "OPERATORS / slowest first"))
     scale = f"{_duration(slowest)} (slowest)" if slowest else "No measurable time"
     report.append(("Full bar", scale))
-    names = {
-        "SEQ_SCAN": "Sequential scan",
-        "READ_PARQUET": "Read Parquet",
-        "CTE": "Build CTE",
-        "CTE_SCAN": "Read CTE",
-        "PROJECTION": "Select columns",
-        "HASH_GROUP_BY": "Group rows",
-        "PERFECT_HASH_GROUP_BY": "Group rows",
-        "ORDER_BY": "Sort",
-        "WINDOW": "Window function",
-    }
     row_width = max(len(f"{node['intermediate_rows']:,}") for node in operators)
     for rank, node in enumerate(operators, 1):
         operator = node["name"].strip()
-        name = names.get(operator, operator.replace("_", " ").capitalize())
+        name = _OPERATOR_NAMES.get(operator, operator.replace("_", " ").capitalize())
         seconds = node["timing"]
         # A nonzero operator gets at least one eighth of a cell.
         units = max(1, round(16 * 8 * seconds / slowest)) if seconds else 0
@@ -245,16 +289,7 @@ def operator_profile(engine: Engine, current: StageResult) -> Report:
     for rank, node in enumerate(operators, 1):
         report.append(("", f"{rank}. {node['name']}"))
         for key, value in node.get("extra_info", {}).items():
-            if key in {
-                "Table",
-                "Join Type",
-                "Conditions",
-                "Filters",
-                "Groups",
-                "Aggregates",
-                "Order By",
-                "Projections",
-            }:
+            if key in _OPERATOR_DETAIL_KEYS:
                 summary = (
                     ", ".join(map(str, value))
                     if isinstance(value, list)
@@ -270,6 +305,7 @@ def operator_profile(engine: Engine, current: StageResult) -> Report:
 
 
 def output_size(engine: Engine, current: StageResult) -> Report:
+    """Report the estimated Arrow memory size of a stage output."""
     size = engine.arrow_size(current.stage.output_table)
     return (
         ("", "Output size"),
@@ -284,31 +320,19 @@ def output_size(engine: Engine, current: StageResult) -> Report:
 def profiles(
     engine: Engine, current: StageResult, previous: StageResult | None
 ) -> Report:
+    """Compute per-column summary statistics for a stage output."""
     report: list[tuple[str, str]] = []
     rows = current.row_count
     table = _quote(current.stage.output_table)
     for name, dtype in engine.schema(current.stage.output_table):
         col = _quote(name)
-        numeric = dtype.startswith(
-            (
-                "INT",
-                "UINT",
-                "BIGINT",
-                "SMALLINT",
-                "TINYINT",
-                "HUGEINT",
-                "UBIGINT",
-                "USMALLINT",
-                "UTINYINT",
-                "UHUGEINT",
-                "DOUBLE",
-                "FLOAT",
-                "DECIMAL",
-            )
-        )
-        extras = f", avg({col}), median({col}), stddev_pop({col})" if numeric else ""
-        if dtype == "VARCHAR":
+        numeric = dtype.startswith(_NUMERIC_TYPES)
+        if numeric:
+            extras = f", avg({col}), median({col}), stddev_pop({col})"
+        elif dtype == "VARCHAR":
             extras = f", count(*) FILTER (WHERE {col} = '')"
+        else:
+            extras = ""
         valid, distinct, low, high, *stats = _row(
             engine,
             f"""
