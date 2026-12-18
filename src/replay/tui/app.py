@@ -19,6 +19,7 @@ from textual.widgets import (
     TabbedContent,
     TabPane,
 )
+from textual.widgets._footer import FooterKey
 
 from replay.debugger import Debugger
 from replay.exceptions import ReplayError
@@ -33,6 +34,46 @@ from replay.tui.widgets import (
     SQLView,
     StageNavigator,
 )
+
+
+class NavigationFooter(Footer):
+    """Keep clickable shortcuts in sync with the focused panel."""
+
+    def on_mount(self) -> None:
+        self.watch(self.screen, "focused", self.recompose, init=False)
+
+    def compose(self) -> ComposeResult:
+        focused = self.screen.focused
+        if focused is None or isinstance(focused, StageNavigator):
+            keys = [
+                ("down", "↑↓", "Move"),
+                ("enter", "Enter", "Inspect"),
+                ("slash", "/", "Find"),
+                ("g", "g", "Jump"),
+                ("left", "←→", "Fold"),
+            ]
+        else:
+            keys = []
+            if isinstance(focused, DataTable):
+                keys.extend([("down", "↑↓", "Rows"), ("right", "←→", "Scroll")])
+            elif isinstance(focused, (SQLView, MetricsView)):
+                keys.append(("down", "↑↓", "Scroll"))
+            else:
+                keys.append(("tab", "Tab", "Focus"))
+            if any(isinstance(node, DataView) for node in focused.ancestors_with_self):
+                keys.append(("n", "p/n", "Page"))
+            keys.extend(
+                [
+                    ("right_square_bracket", "[ ]", "Stage"),
+                    ("escape", "Esc", "Back"),
+                ]
+            )
+        keys.extend(
+            [("?", "?", "Help"), ("comma", ",", "Settings"), ("q", "q", "Quit")]
+        )
+        self.styles.grid_size_columns = len(keys)
+        for key, display, description in keys:
+            yield FooterKey(key, display, description, "")
 
 
 @dataclass
@@ -126,7 +167,7 @@ class ReplayApp(App[None]):
                         yield SchemaView(id="schema-view")
                 yield Static(id="stage-loading")
         yield Static("No execution loaded", id="status-bar")
-        yield Footer(show_command_palette=False)
+        yield NavigationFooter(show_command_palette=False)
 
     def on_mount(self) -> None:
         if self._preferences.theme in self.available_themes:

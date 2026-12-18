@@ -21,6 +21,8 @@ Use the up and down arrows in the pipeline to move between stages. The stage hea
 
 Press **/** to search stages, including folded groups, or **g** to jump by number. Use **Home** and **End** in the pipeline to reach the first and last stages. **Enter** focuses the inspector.
 
+The footer follows keyboard focus. In the pipeline, **←** and **→** fold or expand one group; **z** and **x** collapse or expand all groups. Row counts use K, M and B for thousands, millions and billions. Arrows show growth or reduction from the previous stage in the same branch.
+
 Use **[** and **]** to step between stages without leaving the inspector. Returning to a stage restores its tab, page, cursor and scroll position for this execution. **Esc** closes a dialog, cancels a load or returns to the pipeline. Press **f** to toggle the sidebar, **s** to focus the pipeline, **?** for help or **q** to quit.
 
 Press **,** to open Settings. Choose rows per page, sidebar width (25–44 columns or blank for automatic), theme and startup tab. **Save** writes your defaults to `settings.json` in Replay's per-user configuration directory for the next launch. **Esc** cancels. `--page-size` overrides the saved page size for one run without changing it.

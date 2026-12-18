@@ -1632,6 +1632,26 @@ async def test_find_stage(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
+async def test_contextual_footer(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger, page_size=2)
+    async with app.run_test() as pilot:
+        footer = app.query_one(Footer)
+
+        def labels() -> str:
+            return " ".join(str(item.render()) for item in footer.children)
+
+        assert "Find" in labels() and "Inspect" in labels()
+        await pilot.press("enter")
+        assert "Rows" in labels() and "Page" in labels()
+        await pilot.press("2")
+        await pilot.pause()
+        assert app.query_one(SQLView).has_focus
+        assert "Scroll" in labels() and "Page" not in labels()
+        await pilot.press("escape")
+        assert "Inspect" in labels()
+
+
+@pytest.mark.asyncio
 async def test_inspector_navigation(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     async with app.run_test() as pilot:
