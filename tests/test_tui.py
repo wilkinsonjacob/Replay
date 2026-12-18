@@ -937,6 +937,39 @@ async def test_app_focus_stages_shortcut() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rapid_page_steps_follow_the_requested_page(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=1)
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+        for _ in range(3):
+            app.action_next_page()
+        await pilot.pause()
+        assert view.current_page == tui_debugger.page(1, page=4, page_size=1)
+
+        for _ in range(4):
+            app.action_previous_page()
+        app.action_next_page()
+        await pilot.pause()
+        assert view.current_page == tui_debugger.page(1, page=2, page_size=1)
+
+
+@pytest.mark.asyncio
+async def test_page_buttons_and_keys_share_the_same_target(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger, page_size=1)
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+        view.request_next_page()
+        app.action_next_page()
+        view.request_next_page()
+        await pilot.pause()
+        assert view.current_page == tui_debugger.page(1, page=4, page_size=1)
+
+
+@pytest.mark.asyncio
 async def test_app_next_page_shortcut(
     tui_debugger: Debugger,
 ) -> None:
@@ -1332,6 +1365,56 @@ async def wait_for_stage(app: ReplayApp, stage_id: int) -> None:
 
 
 @pytest.mark.asyncio
+async def test_unchanged_grid_reuses_cells_but_not_position(
+    tui_debugger: Debugger,
+) -> None:
+    columns = ", ".join(f"{i} AS field_{i}" for i in range(123))
+    result = tui_debugger.run(f"SELECT {columns} FROM flights")
+    page = tui_debugger.page(len(result.plan))
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        view = app.query_one(DataView)
+        table = view.query_one(DataTable)
+        view.load(page)
+        await pilot.pause()
+        table.move_cursor(row=2)
+        table.scroll_to(x=100, animate=False)
+        await pilot.pause()
+        assert table.scroll_x > 0
+
+        with patch.object(table, "clear", wraps=table.clear) as clear:
+            view.load(replace(page, stage_id=page.stage_id + 1))
+            await pilot.pause()
+            clear.assert_not_called()
+        assert table.cursor_row == 0 and table.scroll_x == 0
+
+        # Numerically equal values may have different visible text.
+        changed = (0.0, *page.rows[0][1:])
+        view.load(replace(page, rows=(changed, *page.rows[1:])))
+        assert table.get_row_at(0)[0].plain == "0.0"
+
+
+@pytest.mark.asyncio
+async def test_wide_page_skips_per_cell_rich_measurement(
+    tui_debugger: Debugger,
+) -> None:
+    columns = ", ".join(f"{i} AS field_{i}" for i in range(122))
+    result = tui_debugger.run(f"SELECT {columns}, '東京東京東京' AS city FROM flights")
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        table = app.query_one(DataTable)
+        with patch.object(
+            Text, "__rich_measure__", autospec=True, side_effect=Text.__rich_measure__
+        ) as measure:
+            app.select_stage(len(result.plan))
+            await pilot.pause()
+            assert measure.call_count < 2 * len(table.columns)
+        table.scroll_to(x=table.max_scroll_x, animate=False)
+        await pilot.pause()
+        assert "東京東京東京" in table.render_line(1).text
+
+
+@pytest.mark.asyncio
 async def test_wide_table_only_renders_visible_cells(tui_debugger: Debugger) -> None:
     columns = ", ".join(f"{i} AS field_{i}" for i in range(123))
     result = tui_debugger.run(f"SELECT {columns} FROM flights")
@@ -1664,6 +1747,45 @@ async def test_inspector_navigation(tui_debugger: Debugger) -> None:
         await wait_for_stage(app, 1)
         await pilot.press("escape")
         assert app.query_one(StageNavigator).has_focus
+
+
+@pytest.mark.asyncio
+async def test_expired_timer_cannot_rewind_highlight(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        nav = app.query_one(StageNavigator)
+        nav.reveal(3)
+        app._navigate(2)
+        assert nav.selected_stage_id == 3
+        await wait_for_stage(app, 3)
+
+
+@pytest.mark.asyncio
+async def test_completed_job_cannot_rewind_highlight(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        nav = app.query_one(StageNavigator)
+        app.select_stage(2, background=True)
+        assert app._job is not None
+        app._job.result(timeout=3)
+        # The highlight has moved, but its message hasn't reached the app yet.
+        nav.reveal(3)
+        app._finish_job()
+        assert nav.selected_stage_id == 3
+        assert app.selected_stage_id == 1
+        await wait_for_stage(app, 3)
+
+
+@pytest.mark.asyncio
+async def test_direct_stage_selection_supersedes_active_job(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        app.select_stage(2, background=True)
+        app.select_stage(3)
+        await wait_for_stage(app, 3)
+        assert app.query_one(StageNavigator).selected_stage_id == 3
 
 
 @pytest.mark.asyncio

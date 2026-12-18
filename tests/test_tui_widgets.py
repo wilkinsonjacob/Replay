@@ -34,7 +34,8 @@ class WidgetApp(App[None]):
         yield SchemaView(id="schema-view")
 
     def on_data_view_page_requested(self, event: DataView.PageRequested) -> None:
-        self.requested_pages.append(event.page)
+        if self.query_one(DataView).consume_request(event):
+            self.requested_pages.append(event.page)
 
 
 @pytest.fixture
@@ -173,6 +174,12 @@ async def test_data_view_requests_pages(debugger: Debugger) -> None:
     async with app.run_test() as pilot:
         view = app.query_one(DataView)
         view.load(debugger.page(1, page=2, page_size=2))
+        view.request_previous_page()
+        await pilot.pause()
+        view.request_next_page()
+        await pilot.pause()
+        assert app.requested_pages == [1, 3]
+
         view.request_previous_page()
         view.request_next_page()
         await pilot.pause()

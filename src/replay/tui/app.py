@@ -225,7 +225,7 @@ class ReplayApp(App[None]):
         if result is None:
             return
         navigator = self.query_one(StageNavigator)
-        if background or result.planned_stages:
+        if background or result.planned_stages or self._job is not None:
             with navigator.prevent(OptionList.OptionHighlighted):
                 navigator.reveal(stage_id)
         if self._job is not None:
@@ -239,14 +239,13 @@ class ReplayApp(App[None]):
         ):
             self._loading_stage = stage_id
             navigator.mark_loading(stage_id)
-            self._start_job(
+            job = self._start_job(
                 f"Loading stage {stage_id:02d}",
                 lambda: self._read_stage(debugger, stage_id),
             )
-            job = self._job
 
             def show_loading() -> None:
-                if job is self._job and job and not job.done() and not self._cancelling:
+                if job is self._job and not job.done() and not self._cancelling:
                     popup = self.query_one("#stage-loading", Static)
                     target = self._pending or stage_id
                     popup.update(f"Loading stage {target:02d}  |  Esc to cancel")
@@ -256,7 +255,9 @@ class ReplayApp(App[None]):
             return
         self._read_stage(debugger, stage_id)()
 
-    def _start_job(self, label: str, work: Callable[[], Callable[[], None]]) -> None:
+    def _start_job(
+        self, label: str, work: Callable[[], Callable[[], None]]
+    ) -> Future[Callable[[], None]]:
         """Serialize DuckDB work and apply its result on the UI thread."""
         self._cancelling = False
         self._busy = label + "  |  Esc to cancel"
@@ -264,6 +265,7 @@ class ReplayApp(App[None]):
         self._update_status()
         self._job = self._executor.submit(work)
         self.set_timer(0.02, self._finish_job)
+        return self._job
 
     def on_metrics_view_requested(self, event: MetricsView.Requested) -> None:
         debugger = self._debugger
@@ -285,8 +287,8 @@ class ReplayApp(App[None]):
                 self._debugger.interrupt()
             self.set_timer(0.03, self._finish_job)
             return
-        stage_load = self._loading_stage is not None
-        if stage_load:
+        stage_id = self._loading_stage
+        if stage_id is not None:
             self.query_one(StageNavigator).mark_loading(None)
         self._loading_stage = None
         self._job = None
@@ -297,18 +299,28 @@ class ReplayApp(App[None]):
         if self._navigation:
             return
         if self._pending is not None:
-            stage_id, self._pending = self._pending, None
-            self.select_stage(stage_id, background=True)
+            pending, self._pending = self._pending, None
+            self._navigate(pending)
             return
         if self._cancelling:
             if self._selected_stage_id is not None:
                 self.query_one(StageNavigator).reveal(self._selected_stage_id)
             self.notify("Cancelled")
             return
+        # The highlight can move before its message reaches this app.
+        if (
+            stage_id is not None
+            and self.query_one(StageNavigator).selected_stage_id != stage_id
+        ):
+            return
         try:
             job.result()()
         except Exception as exc:
-            title = "Stage selection failed" if stage_load else "Inspection failed"
+            title = (
+                "Stage selection failed"
+                if stage_id is not None
+                else "Inspection failed"
+            )
             self._notify_error(title, exc)
             if self._selected_stage_id is not None:
                 self.query_one(StageNavigator).reveal(self._selected_stage_id)
@@ -438,10 +450,10 @@ class ReplayApp(App[None]):
         if event.option_index != navigator.highlighted:
             return
         stage_id = navigator.selected_stage_id
-        if stage_id is None:
-            return
         self._stop_navigation()
         self._pending = None
+        if stage_id is None:
+            return
         popup = self.query_one("#stage-loading", Static)
         if popup.display:
             popup.update(f"Loading stage {stage_id:02d}  |  Esc to cancel")
@@ -451,14 +463,24 @@ class ReplayApp(App[None]):
         self._navigation = self.set_timer(0.075, lambda: self._navigate(stage_id))
 
     def _navigate(self, stage_id: int) -> None:
+        if self.query_one(StageNavigator).selected_stage_id != stage_id:
+            return
         self._navigation = None
-        self.select_stage(stage_id, background=True)
+        if stage_id != self._selected_stage_id:
+            self.select_stage(stage_id, background=True)
 
     def on_data_view_page_requested(
         self,
         event: DataView.PageRequested,
     ) -> None:
         """Handle pagination requests from the data widget."""
+        if not self.query_one(DataView).consume_request(event):
+            return
+        if (
+            event.source is not None
+            and event.source.stage_id != self._selected_stage_id
+        ):
+            return
         try:
             self.load_page(event.page)
         except (ReplayError, ValueError) as exc:
