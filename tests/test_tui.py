@@ -415,7 +415,7 @@ async def test_app_stage_navigation_event(
 
         navigator.highlighted = 2
 
-        await pilot.pause()
+        await wait_for_stage(app, 3)
 
         assert app.selected_stage_id == 3
 
@@ -432,17 +432,17 @@ async def test_app_stage_keyboard_navigation(
         app.query_one(StageNavigator).focus()
 
         await pilot.press("down")
-        await pilot.pause()
+        await wait_for_stage(app, 2)
 
         assert app.selected_stage_id == 2
 
         await pilot.press("down")
-        await pilot.pause()
+        await wait_for_stage(app, 3)
 
         assert app.selected_stage_id == 3
 
         await pilot.press("up")
-        await pilot.pause()
+        await wait_for_stage(app, 2)
 
         assert app.selected_stage_id == 2
 
@@ -1021,7 +1021,7 @@ async def test_app_stage_selection_error_notification(
             ),
         ):
             await pilot.press("down")
-            await pilot.pause()
+            await pilot.pause(0.2)
             notify.assert_called_once()
             assert notify.call_args.kwargs["title"] == ("Stage selection failed")
 
@@ -1039,7 +1039,7 @@ async def test_app_stage_error_preserves_selection(
             side_effect=InspectionError("Inspection failed"),
         ):
             await pilot.press("down")
-            await pilot.pause()
+            await pilot.pause(0.2)
         assert app.selected_stage_id == original_stage
         navigator = app.query_one(StageNavigator)
         assert navigator.selected_stage_id == original_stage
@@ -1072,10 +1072,10 @@ async def test_app_recovers_after_stage_error(
             side_effect=InspectionError("Inspection failed"),
         ):
             await pilot.press("down")
-            await pilot.pause()
+            await pilot.pause(0.2)
         assert app.selected_stage_id == 1
         await pilot.press("down")
-        await pilot.pause()
+        await wait_for_stage(app, 2)
         assert app.selected_stage_id == 2
 
 
@@ -1374,8 +1374,10 @@ async def test_cte_groups_and_stage_selection(tui_debugger: Debugger) -> None:
         assert nav.option_count == 7
         assert app.selected_stage_id == 1
         await pilot.press("down", "down")
+        await wait_for_stage(app, 3)
         assert app.selected_stage_id == 3
         await pilot.press("left", "enter", "down", "down")
+        await wait_for_stage(app, 4)
         assert app.selected_stage_id == 4
         app.select_stage(2)
         await pilot.pause()
@@ -1430,11 +1432,13 @@ async def test_compact_inspector_navigation(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.press("4", "down", "f")
+        await wait_for_stage(app, 2)
         assert app.selected_stage_id == 2
         assert not app.query_one("#sidebar").display
         assert app.query_one(TabbedContent).active == "schema-tab"
         assert "added" in str(app.query_one("#schema-summary", Static).content)
         await pilot.press("s", "down")
+        await wait_for_stage(app, 3)
         assert "→" in str(app.query_one("#stage-title", Static).content)
         await pilot.press("up")
         assert app.query_one(StageNavigator).has_focus
@@ -1464,6 +1468,7 @@ async def test_narrow_stage_picker(tui_debugger: Debugger) -> None:
         sidebar = app.query_one("#sidebar")
         assert not sidebar.display
         await pilot.press("s", "down", "enter")
+        await wait_for_stage(app, 2)
         assert app.selected_stage_id == 2
         assert not sidebar.display
         await pilot.press("s", "2")
@@ -1473,3 +1478,16 @@ async def test_narrow_stage_picker(tui_debugger: Debugger) -> None:
         await pilot.pause()
         assert sidebar.display
         assert app.selected_stage_id == 2
+
+
+@pytest.mark.asyncio
+async def test_skip_transient_stage(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        nav = app.query_one(StageNavigator)
+        with patch.object(tui_debugger, "page", wraps=tui_debugger.page) as page:
+            nav.highlighted = 1
+            await pilot.pause(0.01)
+            nav.highlighted = 2
+            await wait_for_stage(app, 3)
+            page.assert_called_once_with(3, page=1, page_size=100)

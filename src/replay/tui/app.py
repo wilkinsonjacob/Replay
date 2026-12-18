@@ -6,6 +6,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.events import Resize
+from textual.timer import Timer
 from textual.widgets import Footer, Header, OptionList, Static, TabbedContent, TabPane
 
 from replay.debugger import Debugger
@@ -54,6 +55,7 @@ class ReplayApp(App[None]):
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._job: Future[Callable[[], None]] | None = None
         self._pending: int | None = None
+        self._navigation: Timer | None = None
         self._cancelling = False
         self._busy = ""
         self._debugger = debugger
@@ -126,8 +128,14 @@ class ReplayApp(App[None]):
         self.select_stage(result.stages[0].stage.id)
         self._update_status()
 
+    def _stop_navigation(self) -> None:
+        if self._navigation:
+            self._navigation.stop()
+            self._navigation = None
+
     def select_stage(self, stage_id: int) -> None:
-        """Select a stage and refresh all inspector widgets."""
+        """Select a stage and refresh the inspector."""
+        self._stop_navigation()
         debugger = self._debugger
         if debugger is None:
             return
@@ -196,6 +204,8 @@ class ReplayApp(App[None]):
         self._busy = ""
         self.query_one(MetricsView).disabled = False
         self._update_status()
+        if self._navigation:
+            return
         if self._pending is not None:
             stage_id, self._pending = self._pending, None
             self.select_stage(stage_id)
@@ -213,6 +223,10 @@ class ReplayApp(App[None]):
                 self.query_one(StageNavigator).reveal(self._selected_stage_id)
 
     def action_cancel_load(self) -> None:
+        if self._navigation:
+            self._stop_navigation()
+            if self._selected_stage_id is not None:
+                self.query_one(StageNavigator).reveal(self._selected_stage_id)
         if self._job is None or self._debugger is None:
             return
         self._pending = None
@@ -320,16 +334,22 @@ class ReplayApp(App[None]):
         stage_id = navigator.selected_stage_id
         if stage_id is None:
             return
+        self._stop_navigation()
+        self._pending = None
         if stage_id == self._selected_stage_id and self._job is None:
             return
 
+        self._navigation = self.set_timer(0.075, lambda: self._navigate(stage_id))
+
+    def _navigate(self, stage_id: int) -> None:
+        self._navigation = None
         try:
             self.select_stage(stage_id)
         except ReplayError as exc:
             self._notify_error("Stage selection failed", exc)
 
             if self._selected_stage_id is not None:
-                navigator.reveal(self._selected_stage_id)
+                self.query_one(StageNavigator).reveal(self._selected_stage_id)
 
     def on_data_view_page_requested(
         self,
