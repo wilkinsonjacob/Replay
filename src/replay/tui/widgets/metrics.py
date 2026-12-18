@@ -14,7 +14,10 @@ class MetricsView(VerticalScroll):
     """Overview and opt-in reports for the selected stage."""
 
     class Requested(Message):
+        """Request for an async stage metrics report."""
+
         def __init__(self, stage_id: int, mode: str) -> None:
+            """Initialize a metrics report request."""
             super().__init__()
             self.stage_id = stage_id
             self.mode = mode
@@ -26,12 +29,14 @@ class MetricsView(VerticalScroll):
 
     @property
     def row_delta(self) -> int | None:
+        """Return the row count change from the previous stage."""
         if self.current and self.previous:
             return self.current.row_count - self.previous.row_count
         return None
 
     @property
     def row_change_percent(self) -> float | None:
+        """Return the percentage row count change from the previous stage."""
         delta = self.row_delta
         if delta is None or not self.previous or not self.previous.row_count:
             return None
@@ -39,11 +44,13 @@ class MetricsView(VerticalScroll):
 
     @property
     def column_delta(self) -> int | None:
+        """Return the column count change from the previous stage."""
         if self.current and self.previous:
             return len(self.current.columns) - len(self.previous.columns)
         return None
 
     def compose(self) -> ComposeResult:
+        """Compose the report mode buttons and content area."""
         with Horizontal(id="metrics-menu"):
             for name in (
                 "Overview",
@@ -63,6 +70,7 @@ class MetricsView(VerticalScroll):
         *,
         debugger: Debugger | None = None,
     ) -> None:
+        """Load stage metrics and display the overview report."""
         self.current = current
         self.previous = None if current.stage.starts_branch else previous
         self._debugger = debugger
@@ -90,11 +98,13 @@ class MetricsView(VerticalScroll):
         self._show("overview")
 
     def clear(self) -> None:
+        """Reset the metrics view to its empty state."""
         self.current = self.previous = self._debugger = None
         self._profile = ()
         self.query_one("#metrics-content", Static).update("No stage selected")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Switch the active report when a menu button is pressed."""
         event.stop()
         if event.button.id:
             self._show(event.button.id.removeprefix("metrics-"))
@@ -102,6 +112,7 @@ class MetricsView(VerticalScroll):
     def _overview(
         self, current: StageResult, stages: tuple[StageResult, ...], total: float
     ) -> Report:
+        """Build the overview report for the current stage."""
         rows = current.row_count
         ms = current.execution_time_ms
         report = [("", "ROW IMPACT")]
@@ -167,6 +178,7 @@ class MetricsView(VerticalScroll):
         return tuple(report)
 
     def _show(self, mode: str) -> None:
+        """Render a built-in report or request an async report from the debugger."""
         current = self.current
         if current is None:
             return
@@ -208,17 +220,20 @@ class MetricsView(VerticalScroll):
     def show_report(
         self, mode: str, report: Report, content: Text | None = None
     ) -> None:
+        """Display a generated report and scroll to the top."""
         self._profile = report if mode == "profile" else ()
         self._render_report(mode, report, content)
         self.scroll_home(animate=False)
 
     def on_resize(self) -> None:
+        """Reflow the profile report when the widget is resized."""
         if self._profile:
             self._render_report("profile", self._profile)
 
     def _render_report(
         self, mode: str, report: Report, content: Text | None = None
     ) -> None:
+        """Format and render report entries into the content widget."""
         if content is None:
             content = Text()
         target = self.query_one("#metrics-content", Static)

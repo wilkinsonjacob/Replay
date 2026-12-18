@@ -50,6 +50,7 @@ class Connector(ABC):
         )
 
     def __enter__(self) -> Self:
+        """Enter the connector context and connect."""
         try:
             self.connect()
         except BaseException as exc:
@@ -66,6 +67,7 @@ class Connector(ABC):
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        """Exit the connector context and close."""
         try:
             self.close()
         except Exception as cleanup_error:

@@ -41,6 +41,7 @@ def _bar(width: int, percentage: float | None, elapsed: float, color: str) -> Te
 
 
 def _row(left: Text, right: str, width: int) -> Text:
+    """Align a right-hand label with the left text within width."""
     gap = width - left.cell_len - Text(right).cell_len
     left.append(" " * gap if gap > 0 else "\n   ")
     left.append(right, style="not bold")
@@ -51,6 +52,7 @@ class Preparation:
     """Keep only the latest event per table, even for fast concurrent producers."""
 
     def __init__(self, tables: Iterable[TableReference]) -> None:
+        """Initialize thread-safe progress tracking for tables."""
         self.cancel = Event()
         self._lock = Lock()
         self._events = {
@@ -59,19 +61,23 @@ class Preparation:
         self._phase = "Connecting to Teradata"
 
     def update(self, event: ExtractionProgress) -> None:
+        """Record the latest progress event for a table."""
         with self._lock:
             self._events[event.table] = event
 
     def phase(self, label: str) -> None:
+        """Update the current preparation phase label."""
         self.check()
         with self._lock:
             self._phase = label
 
     def check(self) -> None:
+        """Raise ExtractionCancelledError if cancellation was requested."""
         if self.cancel.is_set():
             raise ExtractionCancelledError("Preparation cancelled")
 
     def snapshot(self) -> tuple[str, tuple[ExtractionProgress, ...]]:
+        """Return the current phase and table progress events."""
         with self._lock:
             return self._phase, tuple(self._events.values())
 
@@ -97,6 +103,7 @@ class ExtractionApp(App[bool]):
     """
 
     def __init__(self, state: Preparation, job: Callable[[], None]) -> None:
+        """Initialize the live extraction progress app."""
         super().__init__()
         self.state = state
         self.job = job
@@ -106,6 +113,7 @@ class ExtractionApp(App[bool]):
         self.started = monotonic()
 
     def compose(self) -> ComposeResult:
+        """Compose the progress header, table list, and footer."""
         yield Header()
         with Vertical(id="transfer"):
             yield Static("Preparing execution", id="phase")
@@ -122,6 +130,7 @@ class ExtractionApp(App[bool]):
         yield Footer()
 
     def on_resize(self, event: Resize) -> None:
+        """Toggle compact layout for small terminals or many tables."""
         compact = (
             event.size.height < 22
             or event.size.width < 70
@@ -130,6 +139,7 @@ class ExtractionApp(App[bool]):
         self.query_one("#transfer").set_class(compact, "compact")
 
     def on_mount(self) -> None:
+        """Apply theme, start the background job, and schedule refreshes."""
         theme = Settings.load().theme
         if theme in self.available_themes:
             self.theme = theme
@@ -137,17 +147,60 @@ class ExtractionApp(App[bool]):
         self.set_interval(0.1, self.refresh_progress)
 
     def on_unmount(self) -> None:
+        """Cancel any running job and shut down the worker pool."""
         if self.preparation_task is not None and not self.preparation_task.done():
             self.state.cancel.set()
         self.pool.shutdown(wait=True)
 
     def action_cancel(self) -> None:
+        """Request cancellation or close a failed extraction view."""
         if self.failed:
             self.exit(False)
         else:
             self.state.cancel.set()
 
+    def _format_event(
+        self, event: ExtractionProgress, spinner: str, elapsed: float, width: int
+    ) -> Text:
+        """Format a single table's progress row and optional transfer bar."""
+        status = event.status
+        symbol, color = {
+            ExtractionStatus.COMPLETE: ("✓", "green"),
+            ExtractionStatus.PENDING: ("○", "dim"),
+            ExtractionStatus.FAILED: ("×", "red"),
+            ExtractionStatus.CANCELLED: ("–", "yellow"),
+        }.get(status, (spinner, "cyan"))
+        label = Text(f"{symbol}  {event.table.qualified_name}", style=f"bold {color}")
+        if status == ExtractionStatus.COMPLETE:
+            detail = f"{event.rows_fetched:,} rows  ·  {decimal(event.bytes_written)}  ·  {event.elapsed_seconds:.1f}s  100%"
+        elif status == ExtractionStatus.EXTRACTING:
+            detail = (
+                f"{event.rows_fetched / event.elapsed_seconds:,.0f} rows/s avg"
+                if event.elapsed_seconds > 0 and event.rows_fetched
+                else "Downloading"
+            )
+        else:
+            detail = status.value.capitalize()
+        line = _row(label, detail, width)
+        if status == ExtractionStatus.EXTRACTING:
+            line.append("\n   ")
+            line.append_text(
+                _bar(
+                    width - (8 if event.percentage is not None else 3),
+                    event.percentage,
+                    elapsed,
+                    color,
+                )
+            )
+            batches = "batch" if event.batches_fetched == 1 else "batches"
+            line.append(
+                f"\n   {event.rows_fetched:,} rows · {event.batches_fetched:,} {batches} · {decimal(event.bytes_written)} · {event.elapsed_seconds:.1f}s",
+                style="not bold",
+            )
+        return line
+
     def refresh_progress(self) -> None:
+        """Redraw table progress and exit or display errors on completion."""
         if self.failed or self.preparation_task is None:
             return
         phase, events = self.state.snapshot()
@@ -164,48 +217,12 @@ class ExtractionApp(App[bool]):
             )
         )
 
-        complete = 0
+        complete = sum(e.status == ExtractionStatus.COMPLETE for e in events)
         for i, event in enumerate(events):
-            status = event.status
-            symbol, color = {
-                ExtractionStatus.COMPLETE: ("✓", "green"),
-                ExtractionStatus.PENDING: ("○", "dim"),
-                ExtractionStatus.FAILED: ("×", "red"),
-                ExtractionStatus.CANCELLED: ("–", "yellow"),
-            }.get(status, (spinner, "cyan"))
-            complete += int(status == ExtractionStatus.COMPLETE)
             widget = self.query_one(f"#source-{i}", Static)
-            width = widget.content_size.width
-            label = Text(
-                f"{symbol}  {event.table.qualified_name}", style=f"bold {color}"
+            widget.update(
+                self._format_event(event, spinner, elapsed, widget.content_size.width)
             )
-            if status == ExtractionStatus.COMPLETE:
-                detail = f"{event.rows_fetched:,} rows  ·  {decimal(event.bytes_written)}  ·  {event.elapsed_seconds:.1f}s  100%"
-            elif status == ExtractionStatus.EXTRACTING:
-                detail = "Downloading"
-                if event.elapsed_seconds > 0 and event.rows_fetched:
-                    detail = (
-                        f"{event.rows_fetched / event.elapsed_seconds:,.0f} rows/s avg"
-                    )
-            else:
-                detail = status.value.capitalize()
-            line = _row(label, detail, width)
-            if status == ExtractionStatus.EXTRACTING:
-                line.append("\n   ")
-                line.append_text(
-                    _bar(
-                        width - (8 if event.percentage is not None else 3),
-                        event.percentage,
-                        elapsed,
-                        color,
-                    )
-                )
-                batches = "batch" if event.batches_fetched == 1 else "batches"
-                line.append(
-                    f"\n   {event.rows_fetched:,} rows · {event.batches_fetched:,} {batches} · {decimal(event.bytes_written)} · {event.elapsed_seconds:.1f}s",
-                    style="not bold",
-                )
-            widget.update(line)
         summary = self.query_one("#summary", Static)
         overall = _row(
             Text(f"{complete}/{len(events)} tables complete"),
@@ -229,7 +246,8 @@ class ExtractionApp(App[bool]):
             not error and self.state.cancel.is_set()
         ):
             self.exit(False)
-        elif error:
+            return
+        if error:
             self.failed = True
             self.query_one("#transfer").add_class("compact")
             self.query_one("#phase", Static).update(f"Failed while {phase.lower()}")
@@ -238,10 +256,11 @@ class ExtractionApp(App[bool]):
                 if isinstance(error, ReplayError)
                 else "Preparation failed. Press Esc to close."
             )
-        else:
-            self.exit(True)
+            return
+        self.exit(True)
 
     def prepare(self) -> None:
+        """Run the progress UI until preparation completes or is cancelled."""
         success = self.run()
         if self.preparation_task is not None:
             self.preparation_task.result()

@@ -9,6 +9,7 @@ from replay.models import Operation, Stage, StageResult
 
 
 def describe_stage(stage: Stage) -> str:
+    """Return a short human-readable title for a stage."""
     query = sqlglot.parse_one(stage.sql, read="duckdb")
     if stage.operation == Operation.ORDER:
         keys = query.args["order"].expressions
@@ -65,18 +66,21 @@ def describe_stage(stage: Stage) -> str:
         action = "Scan"
     if isinstance(table, exp.Subquery):
         return f"{action} subquery {table.alias}"
-    if not table.db and any(c.alias.lower() == table.name.lower() for c in query.ctes):
-        if any(
-            c.alias.lower() == table.name.lower() and c.args.get("materialized")
-            for c in query.ctes
-        ):
-            return f"{'Read' if action == 'Scan' else action} volatile {table.name}"
-        action = "Read CTE" if action == "Scan" else action + " CTE"
+    if not table.db:
+        cte = next(
+            (c for c in query.ctes if c.alias.lower() == table.name.lower()), None
+        )
+        if cte is not None:
+            if cte.args.get("materialized"):
+                prefix = "Read" if action == "Scan" else action
+                return f"{prefix} volatile {table.name}"
+            action = "Read CTE" if action == "Scan" else f"{action} CTE"
     alias = f" ({table.alias})" if table.alias else ""
     return f"{action} {table.name}{alias}"
 
 
 def compact_count(count: int) -> str:
+    """Format a row count compactly with K, M, or B suffixes."""
     for factor, suffix in ((10**9, "B"), (10**6, "M"), (1000, "K")):
         if count >= factor * 0.9995:
             value = count / factor
@@ -99,6 +103,7 @@ class StageNavigator(OptionList):
     def load(
         self, stages: tuple[StageResult, ...], plan: tuple[Stage, ...] = ()
     ) -> None:
+        """Populate the stage list from loaded results and optional full plan."""
         plan = plan or tuple(r.stage for r in stages)
         self._loading_id: int | None = None
         self._plan = {stage.id: stage for stage in plan}
@@ -118,14 +123,17 @@ class StageNavigator(OptionList):
             self.reveal(stages[0].stage.id)
 
     def sync_loaded(self, stages: tuple[StageResult, ...]) -> None:
+        """Update loaded stage results and rebuild if the set changed."""
         if self._loaded.keys() != {item.stage.id for item in stages}:
             self._loaded = {item.stage.id: item for item in stages}
             self._rebuild()
 
     def stage_title(self, stage_id: int) -> str:
+        """Return the display title for a stage ID."""
         return self._titles[stage_id]
 
     def _label(self, stage: Stage) -> Text:
+        """Build the styled option label for a stage."""
         color = {
             Operation.JOIN: "magenta",
             Operation.FILTER: "yellow",
@@ -157,6 +165,7 @@ class StageNavigator(OptionList):
         return label
 
     def on_resize(self) -> None:
+        """Re-render stage labels to fit the updated width."""
         for option in self.options:
             if option.id and option.id.isdecimal():
                 self.replace_option_prompt(
@@ -164,12 +173,14 @@ class StageNavigator(OptionList):
                 )
 
     def mark_loading(self, stage_id: int | None) -> None:
+        """Highlight a stage as currently loading, or clear the indicator."""
         old, self._loading_id = self._loading_id, stage_id
         for key in (old, stage_id):
             if key and self._membership[str(key)] not in self._closed_groups:
                 self.replace_option_prompt(str(key), self._label(self._plan[key]))
 
     def _rebuild(self) -> None:
+        """Rebuild all group headers and stage options."""
         self.clear_options()
         for group, results in self._groups.items():
             if len(self._groups) > 1:
@@ -194,6 +205,7 @@ class StageNavigator(OptionList):
                 self.add_option(Option(self._label(stage), id=str(stage.id)))
 
     def reveal(self, stage_id: int) -> None:
+        """Expand the containing group if needed and highlight a stage."""
         group = self._membership[str(stage_id)]
         if group in self._closed_groups:
             self._closed_groups.remove(group)
@@ -201,10 +213,12 @@ class StageNavigator(OptionList):
         self.highlighted = self.get_option_index(str(stage_id))
 
     def action_boundary(self, last: bool) -> None:
+        """Jump to the first or last stage in the plan."""
         if self._titles:
             self.reveal(max(self._titles) if last else min(self._titles))
 
     def action_fold_all(self, closed: bool) -> None:
+        """Collapse or expand all stage groups."""
         if self.highlighted is None or len(self._groups) < 2:
             return
         key = self.get_option_at_index(self.highlighted).id
@@ -217,6 +231,7 @@ class StageNavigator(OptionList):
         )
 
     def action_fold(self, closed: bool) -> None:
+        """Collapse or expand the group containing the highlighted option."""
         if self.highlighted is None or len(self._groups) < 2:
             return
         key = self.get_option_at_index(self.highlighted).id
@@ -233,11 +248,13 @@ class StageNavigator(OptionList):
         self.highlighted = self.get_option_index(group)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """Toggle group folding when a group header is selected."""
         if event.option_id in self._groups:
             self.action_fold(event.option_id not in self._closed_groups)
 
     @property
     def selected_stage_id(self) -> int | None:
+        """Return the currently highlighted stage ID, if any."""
         if self.highlighted is None:
             return None
         option = self.get_option_at_index(self.highlighted)

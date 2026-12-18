@@ -24,7 +24,7 @@ from textual.widgets._footer import FooterKey
 from replay.debugger import Debugger
 from replay.exceptions import ReplayError
 from replay.exploration import Exploration, Filter
-from replay.models import Operation
+from replay.models import Operation, StageResult
 from replay.tui.screens import HelpScreen
 from replay.tui.screens.explore import DataDetail
 from replay.tui.screens.find import FindScreen
@@ -42,9 +42,11 @@ class NavigationFooter(Footer):
     """Keep clickable shortcuts in sync with the focused panel."""
 
     def on_mount(self) -> None:
+        """Recompose footer shortcuts when focus changes."""
         self.watch(self.screen, "focused", self.recompose, init=False)
 
     def compose(self) -> ComposeResult:
+        """Compose context-sensitive footer key bindings."""
         focused = self.screen.focused
         if focused is None or isinstance(focused, StageNavigator):
             keys = [
@@ -137,6 +139,7 @@ class ReplayApp(App[None]):
         *,
         page_size: int | None = None,
     ) -> None:
+        """Initialize the Replay TUI application."""
         super().__init__()
         self._preferences = Settings.load()
         if page_size is None:
@@ -160,17 +163,21 @@ class ReplayApp(App[None]):
 
     @property
     def page_size(self) -> int:
+        """Return the configured number of rows per page."""
         return self._page_size
 
     @property
     def selected_stage_id(self) -> int | None:
+        """Return the currently selected stage ID."""
         return self._selected_stage_id
 
     @property
     def _active_tab(self) -> str:
+        """Return the ID of the active inspector tab."""
         return self.query_one("#inspector", TabbedContent).active
 
     def compose(self) -> ComposeResult:
+        """Compose the application layout and inspector tabs."""
         yield Header()
         with Horizontal(id="workspace"):
             with Vertical(id="sidebar"):
@@ -192,12 +199,14 @@ class ReplayApp(App[None]):
         yield NavigationFooter(show_command_palette=False)
 
     def on_mount(self) -> None:
+        """Apply theme, load the initial execution, and focus stages."""
         if self._preferences.theme in self.available_themes:
             self.theme = self._preferences.theme
         self.load_execution()
         self.query_one(StageNavigator).focus()
 
     def on_resize(self, event: Resize) -> None:
+        """Adjust compact and narrow layout classes for terminal size."""
         if not self.query("#status-bar"):
             return
         self.screen.set_class(event.size.width < 96, "compact")
@@ -218,12 +227,7 @@ class ReplayApp(App[None]):
         self._follow = None
         navigator = self.query_one(StageNavigator)
         self._selected_stage_id = None
-        if self._debugger is None:
-            navigator.load(())
-            self._clear_inspector()
-            self._update_status()
-            return
-        result = self._debugger.result
+        result = self._debugger.result if self._debugger is not None else None
         if result is None or not result.stages:
             navigator.load(())
             self._clear_inspector()
@@ -234,6 +238,7 @@ class ReplayApp(App[None]):
         self._update_status()
 
     def _stop_navigation(self) -> None:
+        """Cancel any pending debounced stage navigation timer."""
         if self._navigation:
             self._navigation.stop()
             self._navigation = None
@@ -268,6 +273,7 @@ class ReplayApp(App[None]):
             )
 
             def show_loading() -> None:
+                """Show the loading indicator if the stage job is still running."""
                 if job is self._job and not job.done() and not self._cancelling:
                     popup = self.query_one("#stage-loading", Static)
                     target = self._pending or stage_id
@@ -291,17 +297,20 @@ class ReplayApp(App[None]):
         return self._job
 
     def on_metrics_view_requested(self, event: MetricsView.Requested) -> None:
+        """Run a background metrics report calculation."""
         debugger = self._debugger
         if debugger is None or self._job or event.stage_id != self._selected_stage_id:
             return
 
         def calculate() -> Callable[[], None]:
+            """Compute the metrics report on the worker thread."""
             report = debugger.metric_report(event.stage_id, event.mode)
             return lambda: self.query_one(MetricsView).show_report(event.mode, report)
 
         self._start_job(f"Calculating {event.mode}", calculate)
 
     def on_data_view_requested(self, event: DataView.Requested) -> None:
+        """Run a background data stats, export, or query job."""
         debugger = self._debugger
         if (
             not debugger
@@ -316,10 +325,12 @@ class ReplayApp(App[None]):
         view = event.view
 
         def calculate() -> Callable[[], None]:
+            """Execute the requested data operation on the worker thread."""
             if event.stats:
                 stats = debugger.column_stats(stage_id, event.stats, view)
 
                 def show_stats() -> None:
+                    """Open the column statistics modal."""
                     self.push_screen(
                         DataDetail(f"{event.stats} · Matching rows", stats)
                     )
@@ -333,6 +344,7 @@ class ReplayApp(App[None]):
             page = debugger.page(stage_id, page_size=self._page_size, view=view)
 
             def display() -> None:
+                """Update the data view with the new page and exploration state."""
                 position = self._positions.setdefault(
                     stage_id, StagePosition(self._active_tab)
                 )
@@ -345,16 +357,16 @@ class ReplayApp(App[None]):
 
             return display
 
-        label = (
-            "Column statistics"
-            if event.stats
-            else "Exporting CSV"
-            if event.export
-            else "Updating view"
-        )
+        if event.stats:
+            label = "Column statistics"
+        elif event.export:
+            label = "Exporting CSV"
+        else:
+            label = "Updating view"
         self._start_job(label, calculate)
 
     def _finish_job(self) -> None:
+        """Clean up after a background job and apply its UI callback."""
         job = self._job
         if job is None:
             return
@@ -402,6 +414,7 @@ class ReplayApp(App[None]):
                 self.query_one(StageNavigator).reveal(self._selected_stage_id)
 
     def action_cancel_load(self) -> None:
+        """Cancel an active stage load or focus the stage list."""
         if not self._navigation and self._job is None:
             self.action_focus_stages()
             return
@@ -420,6 +433,7 @@ class ReplayApp(App[None]):
         self._debugger.interrupt()
 
     def on_unmount(self) -> None:
+        """Interrupt active work and shut down the worker executor."""
         # Never close the connection underneath the worker.
         if self._job and self._debugger:
             self._job.cancel()
@@ -428,7 +442,35 @@ class ReplayApp(App[None]):
                 wait([self._job], timeout=0.05)
         self._executor.shutdown(wait=True, cancel_futures=True)
 
+    @staticmethod
+    def _stage_title(
+        stage_id: int, label: str, current: StageResult, previous: StageResult | None
+    ) -> Text:
+        """Build the formatted stage heading with row and column deltas."""
+        title = Text()
+        title.append(f"Stage {stage_id:02d}  ", style="bold cyan")
+        title.append(label, style="bold")
+        title.append("\n")
+        if previous and previous.row_count != current.row_count:
+            title.append(f"{previous.row_count:,} → ", style="dim")
+        title.append(f"{current.row_count:,} rows", style="bold")
+        delta = current.row_count - previous.row_count if previous else 0
+        if delta:
+            title.append(
+                f"  ({delta:+,})",
+                style="bold yellow" if delta < 0 else "bold green",
+            )
+        title.append(f"  ·  {len(current.columns):,} columns")
+        if (
+            previous
+            and not delta
+            and (column_change := len(current.columns) - len(previous.columns))
+        ):
+            title.append(f"  ({column_change:+,})", style="cyan")
+        return title
+
     def _read_stage(self, debugger: Debugger, stage_id: int) -> Callable[[], None]:
+        """Load stage data and metadata on the worker thread."""
         current = debugger.get_stage(stage_id)
         previous = (
             debugger.get_stage(stage_id - 1)
@@ -454,6 +496,7 @@ class ReplayApp(App[None]):
         previous_schema = debugger.schema(previous.stage.id) if previous else None
 
         def display() -> None:
+            """Apply the loaded stage data and metadata to the UI."""
             self._save_position()
             self._selected_stage_id = stage_id
             if position and view != saved:
@@ -471,27 +514,9 @@ class ReplayApp(App[None]):
                 f"Pipeline   {stage_id:02d} / {len(result.plan):02d}"
             )
             self.sub_title = current.stage.scope or self.SUB_TITLE or ""
-            title = Text()
-            title.append(f"Stage {stage_id:02d}  ", style="bold cyan")
-            title.append(navigator.stage_title(stage_id), style="bold")
-            title.append("\n")
-            if previous and previous.row_count != current.row_count:
-                title.append(f"{previous.row_count:,} → ", style="dim")
-            title.append(f"{current.row_count:,} rows", style="bold")
-            delta = current.row_count - previous.row_count if previous else 0
-            if delta:
-                title.append(
-                    f"  ({delta:+,})",
-                    style="bold yellow" if delta < 0 else "bold green",
-                )
-            title.append(f"  ·  {len(current.columns):,} columns")
-            if (
-                previous
-                and not delta
-                and (column_change := len(current.columns) - len(previous.columns))
-            ):
-                title.append(f"  ({column_change:+,})", style="cyan")
-
+            title = self._stage_title(
+                stage_id, navigator.stage_title(stage_id), current, previous
+            )
             self.query_one("#stage-title", Static).update(title)
             self._operation = current.stage.operation
             self._tab_loaders = {
@@ -526,6 +551,7 @@ class ReplayApp(App[None]):
         if view != Exploration():
 
             def read() -> Callable[[], None]:
+                """Fetch the requested data page on the worker thread."""
                 result = debugger.page(
                     stage_id, page=page, page_size=self._page_size, view=view
                 )
@@ -564,6 +590,7 @@ class ReplayApp(App[None]):
         self._navigation = self.set_timer(0.075, lambda: self._navigate(stage_id))
 
     def _navigate(self, stage_id: int) -> None:
+        """Select the highlighted stage if it is still active."""
         if self.query_one(StageNavigator).selected_stage_id != stage_id:
             return
         self._navigation = None
@@ -602,7 +629,6 @@ class ReplayApp(App[None]):
 
     def _update_status(self) -> None:
         """Display execution and equivalence verification status."""
-
         status = self.query_one("#status-bar", Static)
         if self._busy:
             status.update(self._busy + "...")
@@ -660,6 +686,7 @@ class ReplayApp(App[None]):
         status.update(content)
 
     def _save_position(self) -> None:
+        """Save the active tab, page, scroll offsets, and cursors."""
         stage_id = self._selected_stage_id
         if stage_id is None:
             return
@@ -680,6 +707,7 @@ class ReplayApp(App[None]):
                 position.cursors[tab] = panel.cursor_coordinate
 
     def _load_active_tab(self) -> None:
+        """Load the active tab's content and restore its scroll position."""
         tab = self._active_tab
         if load := self._tab_loaders.pop(tab, None):
             load()
@@ -695,16 +723,19 @@ class ReplayApp(App[None]):
             offset = position.offsets[tab]
 
             def restore() -> None:
+                """Restore the saved scroll offset if the stage and tab match."""
                 if self._selected_stage_id == stage_id and self._active_tab == tab:
                     panel.scroll_to(*offset, animate=False, force=True)
 
             self.call_after_refresh(restore)
 
     def on_tabbed_content_tab_activated(self) -> None:
+        """Load tab content and refresh the status bar on tab switch."""
         self._load_active_tab()
         self._update_status()
 
     def _show_tab(self, tab_id: str) -> None:
+        """Switch to the given inspector tab and focus it if inspecting."""
         inspecting = not self.query_one(StageNavigator).has_focus
         self.query_one("#inspector", TabbedContent).active = tab_id
         if self.screen.has_class("narrow") and self.query_one("#sidebar").display:
@@ -713,6 +744,7 @@ class ReplayApp(App[None]):
             self.call_after_refresh(self._focus_inspector)
 
     def action_find_stage(self, number: bool) -> None:
+        """Open the stage search or jump-by-number modal."""
         result = self._debugger.result if self._debugger else None
         if not result:
             return
@@ -724,6 +756,7 @@ class ReplayApp(App[None]):
         }
 
         def jump(stage_id: int | None) -> None:
+            """Reveal the chosen stage in the navigator."""
             if stage_id is not None:
                 navigator.reveal(stage_id)
 
@@ -731,6 +764,7 @@ class ReplayApp(App[None]):
         self.push_screen(FindScreen(prompt, choices, number=number), jump)
 
     def action_step(self, delta: int) -> None:
+        """Move the stage selection by a relative step."""
         navigator = self.query_one(StageNavigator)
         current = navigator.selected_stage_id or self._selected_stage_id
         result = self._debugger.result if self._debugger else None
@@ -738,11 +772,13 @@ class ReplayApp(App[None]):
             navigator.reveal(current + delta)
 
     def _focus_inspector(self) -> None:
+        """Focus the active inspector tab's primary widget."""
         self.query_one(f"#{self._active_tab}").query_one(
             "DataTable, SQLView, MetricsView"
         ).focus()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """Focus the inspector when a stage is explicitly selected."""
         if (
             isinstance(event.option_list, StageNavigator)
             and event.option_id
@@ -754,11 +790,13 @@ class ReplayApp(App[None]):
                 self._focus_inspector()
 
     def action_focus_stages(self) -> None:
+        """Show the sidebar and focus the stage navigator."""
         self.query_one("#sidebar").display = True
         self.query_one(StageNavigator).focus()
         self._update_status()
 
     def action_toggle_sidebar(self) -> None:
+        """Toggle sidebar visibility and update focus."""
         sidebar = self.query_one("#sidebar")
         if sidebar.display:
             sidebar.display = False
@@ -768,32 +806,39 @@ class ReplayApp(App[None]):
             self.action_focus_stages()
 
     def action_show_data(self) -> None:
+        """Switch to the Data inspector tab."""
         self._show_tab("data-tab")
 
     def action_show_sql(self) -> None:
+        """Switch to the SQL inspector tab."""
         self._show_tab("sql-tab")
 
     def action_show_metrics(self) -> None:
+        """Switch to the Metrics inspector tab."""
         self._show_tab("metrics-tab")
 
     def action_show_schema(self) -> None:
+        """Switch to the Schema inspector tab."""
         self._show_tab("schema-tab")
 
     def action_next_page(self) -> None:
+        """Request the next page of data."""
         if self._active_tab == "data-tab":
             self.query_one(DataView).request_next_page()
 
     def action_show_help(self) -> None:
+        """Open the keyboard shortcuts help modal."""
         self.push_screen(HelpScreen())
 
     def action_settings(self) -> None:
+        """Open the settings modal."""
         self.push_screen(SettingsScreen())
 
     def action_previous_page(self) -> None:
+        """Request the previous page of data."""
         if self._active_tab == "data-tab":
             self.query_one(DataView).request_previous_page()
 
     def _notify_error(self, title: str, error: Exception) -> None:
         """Display a recoverable error without closing the application."""
-
         self.notify(str(error), title=title, severity="error", timeout=5)

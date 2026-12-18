@@ -33,10 +33,12 @@ stderr = Console(stderr=True)
 
 
 def _interactive() -> bool:
+    """Return whether stdin and stdout are both interactive TTYs."""
     return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
 
 
 def version_callback(value: bool) -> None:
+    """Print the installed package version and exit when requested."""
     if value:
         typer.echo(f"Replay {version('replay')}")
         raise typer.Exit()
@@ -58,21 +60,24 @@ def root(
     """Inspect and debug SQL transformations locally."""
 
 
+def _parse_assignments(items: list[str]) -> dict[str, str]:
+    """Parse unique TABLE=VALUE CLI option entries into a lowercase-keyed dict."""
+    result: dict[str, str] = {}
+    for item in items:
+        key, _, value = item.partition("=")
+        key = key.strip().lower()
+        if not key or not value.strip() or key in result:
+            raise ValueError("Expected a unique TABLE=VALUE per option")
+        result[key] = value.strip()
+    return result
+
+
 def _rules(
     columns: list[str], predicates: list[str], full: list[str]
 ) -> dict[str, TableSettings]:
-    def assignments(items: list[str]) -> dict[str, str]:
-        result: dict[str, str] = {}
-        for item in items:
-            key, _, value = item.partition("=")
-            key = key.strip().lower()
-            if not key or not value.strip() or key in result:
-                raise ValueError("Expected a unique TABLE=VALUE per option")
-            result[key] = value.strip()
-        return result
-
-    dates = assignments(columns)
-    filters = assignments(predicates)
+    """Combine CLI table-level date, predicate, and full-table options."""
+    dates = _parse_assignments(columns)
+    filters = _parse_assignments(predicates)
     whole = {name.lower() for name in full}
     return {
         key: TableSettings(dates.get(key), filters.get(key), key in whole)
@@ -368,6 +373,7 @@ def debug(
         raise typer.BadParameter("Extraction options require --source teradata")
 
     def remote(sql: str, debugger: Debugger) -> None:
+        """Extract Teradata sources, execute stages, and launch the debugger."""
         if (
             sum(
                 (
@@ -444,6 +450,7 @@ def debug(
         with TemporaryDirectory(prefix="replay-") as directory:
 
             def prepare() -> None:
+                """Extract remote tables, run SQL stages, and optionally save a snapshot."""
                 state.check()
                 with TeradataConnector(settings.teradata_config()) as connector:
                     state.phase("Extracting source tables")
@@ -471,6 +478,7 @@ def debug(
             ReplayApp(debugger, page_size=page_size).run()
 
     def run_debugger() -> None:
+        """Validate inputs, prepare datasets, and run the interactive debugger."""
         sql = sql_file.read_text(encoding="utf-8")
 
         if not sql.strip():
@@ -537,6 +545,7 @@ def debug(
 
 
 def main() -> None:
+    """Entry point for the replay CLI."""
     app()
 
 

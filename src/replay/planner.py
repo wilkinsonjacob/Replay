@@ -16,6 +16,8 @@ from replay.queries import (
 
 
 class Planner:
+    """Translates, validates, and decomposes SQL scripts into replay stages."""
+
     _SUPPORTED_FUNCTIONS = (
         exp.Exists,
         exp.RowNumber,
@@ -63,7 +65,42 @@ class Planner:
         exp.TryCast,
     )
 
+    _UNSUPPORTED_EXPRESSIONS = (
+        exp.Intersect,
+        exp.Except,
+        exp.Unnest,
+        exp.Explode,
+        exp.Rollup,
+        exp.Cube,
+        exp.GroupingSets,
+        exp.Filter,
+        exp.DDL,
+        exp.DML,
+        exp.Command,
+        exp.Into,
+        exp.Limit,
+        exp.Offset,
+        exp.Values,
+    )
+
+    _SUPPORTED_SELECT_CLAUSES = frozenset(
+        {
+            "expressions",
+            "from_",
+            "joins",
+            "where",
+            "group",
+            "having",
+            "windows",
+            "qualify",
+            "distinct",
+            "order",
+            "with_",
+        }
+    )
+
     def parse(self, sql: str, *, dialect: str = "duckdb") -> Query:
+        """Parse a single SQL query into a SQLGlot AST."""
         items = statements(self.translate(sql, dialect=dialect))
         if len(items) != 1 or items[0].target:
             raise UnsupportedSQLError(
@@ -72,6 +109,7 @@ class Planner:
         return items[0].query
 
     def translate(self, sql: str, *, dialect: str = "teradata") -> str:
+        """Translate supported SQL dialects into validated DuckDB SQL."""
         if dialect.lower() == "duckdb":
             return sql
         if dialect.lower() != "teradata":
@@ -91,6 +129,7 @@ class Planner:
         return translated
 
     def _translate_query(self, query: Query) -> str:
+        """Rewrite Teradata-specific functions and render DuckDB SQL."""
         if query.find(exp.FormatPhrase, exp.AddMonths, exp.Div):
             raise UnsupportedSQLError(
                 "Teradata FORMAT phrases, ADD_MONTHS and division require "
@@ -125,83 +164,59 @@ class Planner:
         return translated
 
     def _validate(self, query: Query, *, translating: bool = False) -> None:
+        """Ensure a parsed query uses only supported SQL constructs."""
         if isinstance(query, exp.Select) and not query.args.get("from_"):
             raise UnsupportedSQLError("SELECT statements must have a FROM clause")
         for node in query.walk():
-            if isinstance(
-                node,
-                (
-                    exp.Intersect,
-                    exp.Except,
-                    exp.Unnest,
-                    exp.Explode,
-                    exp.Rollup,
-                    exp.Cube,
-                    exp.GroupingSets,
-                    exp.Filter,
-                    exp.DDL,
-                    exp.DML,
-                    exp.Command,
-                    exp.Into,
-                    exp.Limit,
-                    exp.Offset,
-                    exp.Values,
-                ),
-            ):
+            if isinstance(node, self._UNSUPPORTED_EXPRESSIONS):
                 raise UnsupportedSQLError(f"Unsupported SQL expression: {node.key}")
             if isinstance(node, exp.Select):
                 for key, value in node.args.items():
-                    if value and key not in {
-                        "expressions",
-                        "from_",
-                        "joins",
-                        "where",
-                        "group",
-                        "having",
-                        "windows",
-                        "qualify",
-                        "distinct",
-                        "order",
-                        "with_",
-                    }:
+                    if value and key not in self._SUPPORTED_SELECT_CLAUSES:
                         raise UnsupportedSQLError(f"Unsupported SELECT clause: {key}")
                 source = node.args.get("from_")
                 if source and not isinstance(source.this, (exp.Table, exp.Subquery)):
                     raise UnsupportedSQLError("Expected a table or derived query")
-            if isinstance(node, exp.Join) and (
-                not isinstance(node.this, (exp.Table, exp.Subquery))
-                or node.method
-                or node.args.get("using")
-                or (node.side, node.kind)
-                not in {("", ""), ("", "INNER"), ("LEFT", ""), ("LEFT", "OUTER")}
-                or not node.args.get("on")
-            ):
-                raise UnsupportedSQLError(
-                    "Only INNER and LEFT joins with ON are supported"
-                )
-            if isinstance(node, exp.Table) and (
-                node.catalog
-                or not isinstance(node.this, exp.Identifier)
-                or any(
-                    v for k, v in node.args.items() if k not in {"this", "db", "alias"}
-                )
-            ):
-                raise UnsupportedSQLError("Only named source tables are supported")
-            if isinstance(node, exp.Where):
+            elif isinstance(node, exp.Join):
+                if (
+                    not isinstance(node.this, (exp.Table, exp.Subquery))
+                    or node.method
+                    or node.args.get("using")
+                    or (node.side, node.kind)
+                    not in {("", ""), ("", "INNER"), ("LEFT", ""), ("LEFT", "OUTER")}
+                    or not node.args.get("on")
+                ):
+                    raise UnsupportedSQLError(
+                        "Only INNER and LEFT joins with ON are supported"
+                    )
+            elif isinstance(node, exp.Table):
+                if (
+                    node.catalog
+                    or not isinstance(node.this, exp.Identifier)
+                    or any(
+                        v
+                        for k, v in node.args.items()
+                        if k not in {"this", "db", "alias"}
+                    )
+                ):
+                    raise UnsupportedSQLError("Only named source tables are supported")
+            elif isinstance(node, exp.Where):
                 for expr in node.walk(prune=lambda e: isinstance(e, exp.Query)):
                     if isinstance(expr, (exp.Window, exp.AggFunc)):
                         raise UnsupportedSQLError(
                             "Window and aggregate functions cannot be used directly in WHERE"
                         )
-            if isinstance(node, exp.Group) and (
-                node.args.get("all")
-                or node.args.get("totals")
-                or node.find(exp.Window, exp.AggFunc)
-            ):
-                raise UnsupportedSQLError("Unsupported GROUP BY expression")
-            if isinstance(node, exp.Star) and any(node.args.values()):
-                raise UnsupportedSQLError("Wildcard modifiers are not supported")
-            if isinstance(node, exp.Func) and not isinstance(
+            elif isinstance(node, exp.Group):
+                if (
+                    node.args.get("all")
+                    or node.args.get("totals")
+                    or node.find(exp.Window, exp.AggFunc)
+                ):
+                    raise UnsupportedSQLError("Unsupported GROUP BY expression")
+            elif isinstance(node, exp.Star):
+                if any(node.args.values()):
+                    raise UnsupportedSQLError("Wildcard modifiers are not supported")
+            elif isinstance(node, exp.Func) and not isinstance(
                 node, self._SUPPORTED_FUNCTIONS
             ):
                 if translating and isinstance(node, exp.Anonymous):
@@ -211,6 +226,7 @@ class Planner:
                 )
 
     def _script(self, sql: str) -> list[Statement]:
+        """Parse, validate, and expand a DuckDB SQL script."""
         items = statements(sql)
         for item in items:
             self._validate(item.query)
@@ -220,11 +236,13 @@ class Planner:
         return items
 
     def tables(self, sql: str, *, dialect: str = "duckdb") -> Iterator[exp.Table]:
+        """Yield physical source table AST nodes referenced by the SQL."""
         items = self._script(self.translate(sql, dialect=dialect))
         for query in expanded(items):
             yield from physical_tables(query)
 
     def sources(self, sql: str, *, dialect: str = "duckdb") -> tuple[str, ...]:
+        """Return deduplicated lowercase source table names referenced by the SQL."""
         names = (
             ".".join(part.lower() for part in (t.db, t.name) if part)
             for t in self.tables(sql, dialect=dialect)
@@ -232,6 +250,7 @@ class Planner:
         return tuple(dict.fromkeys(names))
 
     def plan(self, sql: str, *, dialect: str = "duckdb") -> tuple[Stage, ...]:
+        """Decompose a SQL script into ordered transformation stages."""
         stages, _ = self.plan_script(sql, dialect=dialect)
         return stages
 
@@ -270,6 +289,7 @@ class Planner:
         inherited: int,
         owner: str | None = None,
     ) -> None:
+        """Plan CTEs and body stages for a single query."""
         clause = query.args.get("with_")
         for i, cte in enumerate(query.ctes):
             assert isinstance(clause, exp.With)
@@ -313,6 +333,7 @@ class Planner:
         scope: str | None,
         cte: str | None,
     ) -> None:
+        """Append a planned stage, rewriting volatile CTE references if needed."""
         number = len(stages) + 1
         execution_sql = None
         clause = query.args.get("with_")
@@ -339,7 +360,10 @@ class Planner:
     def _body(
         self, query: Query, stages: list[Stage], scope: str | None, cte: str | None
     ) -> None:
+        """Decompose a query body into clause-by-clause stages."""
+
         def emit(sql: exp.Expr, op: Operation, name: str) -> None:
+            """Emit a stage for the current query."""
             self._emit(stages, sql, op, name, scope, cte)
 
         order = query.args.get("order")

@@ -19,6 +19,7 @@ class Statement:
 
 
 def _temporary(node: exp.Create) -> Statement:
+    """Parse a CREATE VOLATILE/TEMPORARY TABLE AS SELECT statement."""
     table = node.this
     props = node.args.get("properties")
     if (
@@ -61,6 +62,7 @@ def _temporary(node: exp.Create) -> Statement:
 
 
 def statements(sql: str, dialect: str = "duckdb") -> list[Statement]:
+    """Parse SQL text into validated SELECT, UNION, or volatile table statements."""
     try:
         nodes = sqlglot.parse(sql, read=dialect)
     except (ParseError, TokenError) as exc:
@@ -89,6 +91,7 @@ def statements(sql: str, dialect: str = "duckdb") -> list[Statement]:
 
 
 def with_definitions(query: Query, definitions: list[exp.CTE]) -> Query:
+    """Prepend CTE definitions to a query while rejecting duplicate names."""
     if not definitions:
         return query
     copy = query.copy()

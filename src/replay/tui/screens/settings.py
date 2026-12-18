@@ -17,6 +17,7 @@ TABS = {
 
 
 def settings_path() -> Path:
+    """Return the path to the persisted settings file."""
     return Path(typer.get_app_dir("Replay")) / "settings.json"
 
 
@@ -28,6 +29,7 @@ class Settings:
     startup: str = "data-tab"
 
     def __post_init__(self) -> None:
+        """Validate display settings values."""
         if type(self.page_size) is not int or self.page_size < 1:
             raise ValueError("Page size must be positive.")
         width = self.sidebar_width
@@ -38,6 +40,7 @@ class Settings:
 
     @classmethod
     def load(cls) -> "Settings":
+        """Load saved settings or fall back to defaults."""
         try:
             return cls(**json.loads(settings_path().read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError):
@@ -57,6 +60,7 @@ class SettingsScreen(ModalScreen[None]):
     """
 
     def compose(self) -> ComposeResult:
+        """Compose the settings form."""
         saved = Settings.load()
         themes = self.app.available_themes
         theme = saved.theme if saved.theme in themes else self.app.theme
@@ -91,21 +95,22 @@ class SettingsScreen(ModalScreen[None]):
                 yield Button("Save", variant="primary", id="save")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "save":
-            width = self.query_one("#width", Input).value
-            try:
-                settings = Settings(
-                    int(self.query_one("#rows", Input).value or "0"),
-                    int(width) if width else None,
-                    str(self.query_one("#theme", Select).value),
-                    str(self.query_one("#startup", Select).value),
-                )
-                path = settings_path()
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(
-                    json.dumps(asdict(settings), indent=2), encoding="utf-8"
-                )
-            except (ValueError, OSError) as exc:
-                self.query_one("#error", Static).update(str(exc))
-                return
+        """Save validated settings or dismiss the dialog."""
+        if event.button.id != "save":
+            self.dismiss()
+            return
+        width = self.query_one("#width", Input).value
+        try:
+            settings = Settings(
+                int(self.query_one("#rows", Input).value or "0"),
+                int(width) if width else None,
+                str(self.query_one("#theme", Select).value),
+                str(self.query_one("#startup", Select).value),
+            )
+            path = settings_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
+        except (ValueError, OSError) as exc:
+            self.query_one("#error", Static).update(str(exc))
+            return
         self.dismiss()

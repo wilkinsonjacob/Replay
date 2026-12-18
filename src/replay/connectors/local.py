@@ -38,34 +38,42 @@ class LocalFileConnector(Connector):
     _SUPPORTED_EXTENSIONS = frozenset({".csv", ".parquet"})
 
     def __init__(self, directory: str | Path) -> None:
+        """Initialize the connector for a local dataset directory."""
         self._directory = Path(directory).resolve()
         self._connection: duckdb.DuckDBPyConnection | None = None
         self._datasets: dict[str, Path] = {}
 
     @property
     def name(self) -> str:
+        """Return the connector's source type."""
         return "local"
 
     @property
     def connected(self) -> bool:
+        """Return whether the connector is connected."""
         return self._connection is not None
 
     @property
     def directory(self) -> Path:
+        """Return the resolved dataset directory."""
         return self._directory
 
     def new_worker(self) -> "LocalFileConnector":
+        """Return an independent, disconnected connector for concurrent work."""
         return LocalFileConnector(self._directory)
 
     @property
     def datasets(self) -> dict[str, Path]:
+        """Return a copy of the discovered dataset paths."""
         return self._datasets.copy()
 
     @property
     def tables(self) -> tuple[TableReference, ...]:
+        """Return references to all discovered datasets."""
         return tuple(TableReference(name=name) for name in sorted(self._datasets))
 
     def connect(self) -> None:
+        """Discover datasets and open an in-memory DuckDB connection."""
         if self.connected:
             return
         if not self._directory.is_dir():
@@ -81,6 +89,7 @@ class LocalFileConnector(Connector):
         self._datasets = datasets
 
     def close(self) -> None:
+        """Close the DuckDB connection and clear discovered datasets."""
         if self._connection is None:
             return
         try:
@@ -97,6 +106,7 @@ class LocalFileConnector(Connector):
         on_progress: ProgressCallback | None = None,
         cancel_event: Event | None = None,
     ) -> ExtractionResult:
+        """Extract a local dataset into a Parquet file."""
         self._ensure_connected()
         started = perf_counter()
         destination = Path(destination)
@@ -111,6 +121,7 @@ class LocalFileConnector(Connector):
             status: ExtractionStatus,
             message: str | None = None,
         ) -> None:
+            """Report extraction progress if a callback is registered."""
             if on_progress is not None:
                 on_progress(
                     ExtractionProgress(
@@ -124,6 +135,7 @@ class LocalFileConnector(Connector):
                 )
 
         def emit_terminal(status: ExtractionStatus, message: str | None = None) -> None:
+            """Report a terminal extraction status without propagating callback errors."""
             try:
                 emit(status, message)
             except Exception:
@@ -208,10 +220,7 @@ class LocalFileConnector(Connector):
             raise ExtractionError(
                 f"Failed to extract {request.table.qualified_name}: {exc}"
             ) from exc
-        except ExtractionError as exc:
-            emit_terminal(ExtractionStatus.FAILED, str(exc))
-            raise
-        except TableNotFoundError as exc:
+        except (ExtractionError, TableNotFoundError) as exc:
             emit_terminal(ExtractionStatus.FAILED, str(exc))
             raise
         finally:
@@ -226,6 +235,7 @@ class LocalFileConnector(Connector):
                     active_error.add_note(f"Extraction cleanup failed: {cleanup_error}")
 
     def _discover_datasets(self) -> dict[str, Path]:
+        """Scan the directory for supported CSV and Parquet datasets."""
         datasets: dict[str, Path] = {}
         for path in sorted(self._directory.iterdir()):
             if not path.is_file():
@@ -242,6 +252,7 @@ class LocalFileConnector(Connector):
         self,
         table: TableReference,
     ) -> Path:
+        """Resolve a table reference to its local dataset path."""
         if table.schema is not None:
             raise TableNotFoundError(table)
         path = self._datasets.get(table.name.lower())
@@ -250,6 +261,7 @@ class LocalFileConnector(Connector):
         return path
 
     def _get_connection(self) -> duckdb.DuckDBPyConnection:
+        """Return the active DuckDB connection."""
         self._ensure_connected()
         connection = self._connection
         if connection is None:
@@ -258,6 +270,7 @@ class LocalFileConnector(Connector):
 
     @staticmethod
     def _validate_destination(destination: Path) -> None:
+        """Validate that the destination path is a new Parquet file in an existing directory."""
         if destination.suffix.lower() != ".parquet":
             raise ExtractionError("Extraction destination must be a Parquet file")
         if os.path.lexists(destination):
@@ -272,6 +285,7 @@ class LocalFileConnector(Connector):
         source: Path,
         request: ExtractionRequest,
     ) -> tuple[str, list[object]]:
+        """Build a parameterized DuckDB query for the extraction request."""
         reader = "read_csv_auto" if source.suffix.lower() == ".csv" else "read_parquet"
         query = f"SELECT * FROM {reader}(?)"
         parameters: list[object] = [str(source)]
@@ -306,11 +320,13 @@ class LocalFileConnector(Connector):
 
     @staticmethod
     def _quote_identifier(identifier: str) -> str:
+        """Quote a SQL identifier for DuckDB."""
         escaped = identifier.replace('"', '""')
         return f'"{escaped}"'
 
     @staticmethod
     def _validate_predicate(predicate: str) -> str:
+        """Validate an extraction predicate using DuckDB syntax."""
         try:
             return validate_predicate(predicate, dialect="duckdb")
         except ConnectorConfigurationError as exc:
@@ -321,6 +337,7 @@ class LocalFileConnector(Connector):
         request: ExtractionRequest,
         rows: int,
     ) -> None:
+        """Raise an error if extracted rows exceed configured limits."""
         limits = request.limits
         if rows > limits.max_rows_per_table:
             raise ExtractionLimitError(
@@ -340,6 +357,7 @@ class LocalFileConnector(Connector):
         request: ExtractionRequest,
         size: int,
     ) -> None:
+        """Raise an error if the output file exceeds the byte limit."""
         maximum = request.limits.max_total_bytes
         if size > maximum:
             raise ExtractionLimitError(
@@ -353,6 +371,7 @@ class LocalFileConnector(Connector):
         request: ExtractionRequest,
         started: float,
     ) -> None:
+        """Raise an error if the extraction has exceeded its timeout."""
         elapsed = perf_counter() - started
         if elapsed > request.limits.timeout_seconds:
             raise ExtractionTimeoutError(

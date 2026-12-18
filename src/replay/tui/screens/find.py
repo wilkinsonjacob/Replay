@@ -25,12 +25,14 @@ class FindScreen(ModalScreen[int | None]):
     def __init__(
         self, prompt: str, choices: dict[int, str], *, number: bool = False
     ) -> None:
+        """Initialize the stage search modal."""
         super().__init__()
         self.prompt = prompt
         self.choices = choices
         self.number = number
 
     def compose(self) -> ComposeResult:
+        """Compose the search input and result list."""
         with Vertical():
             yield Input(
                 placeholder=self.prompt, type="integer" if self.number else "text"
@@ -39,12 +41,15 @@ class FindScreen(ModalScreen[int | None]):
             yield Static()
 
     def on_mount(self) -> None:
+        """Populate the initial list of choices."""
         self._filter("")
 
     def on_input_changed(self, event: Input.Changed) -> None:
+        """Filter choices as the search query changes."""
         self._filter(event.value.strip().casefold())
 
     def _filter(self, query: str) -> None:
+        """Update the option list to match the query."""
         results = self.query_one(OptionList)
         results.clear_options()
         for key, label in self.choices.items():
@@ -62,13 +67,16 @@ class FindScreen(ModalScreen[int | None]):
         )
 
     def action_move(self, step: int) -> None:
+        """Move the highlighted option up or down."""
         results = self.query_one(OptionList)
         if results.highlighted is not None:
             results.highlighted = (results.highlighted + step) % results.option_count
 
     def on_input_submitted(self) -> None:
+        """Select the highlighted option when Enter is pressed."""
         self.query_one(OptionList).action_select()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """Dismiss the modal with the chosen stage ID."""
         if event.option_id:
             self.dismiss(int(event.option_id))

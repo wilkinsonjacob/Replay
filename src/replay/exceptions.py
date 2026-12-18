@@ -45,8 +45,8 @@ class StageExecutionError(ExecutionError):
     """Raised when a transformation stage fails."""
 
     def __init__(self, stage: Stage, message: str) -> None:
+        """Initialize with the failing stage and error message."""
         self.stage = stage
-
         super().__init__(f"Stage {stage.id} ({stage.name}) failed: {message}")
 
 
@@ -66,8 +66,8 @@ class StageNotFoundError(InspectionError):
     """Raised when a requested stage does not exist."""
 
     def __init__(self, stage_id: int) -> None:
+        """Initialize with the missing stage ID."""
         self.stage_id = stage_id
-
         super().__init__(f"Stage {stage_id} does not exist")
 
 
@@ -79,6 +79,7 @@ class UnregisteredDatasetError(SourceValidationError):
     """Raised when SQL references an unregistered dataset."""
 
     def __init__(self, name: str) -> None:
+        """Initialize with the unregistered dataset name."""
         self.name = name
         super().__init__(f"Dataset is not registered: {name!r}")
 
@@ -87,5 +88,6 @@ class InternalTableReferenceError(SourceValidationError):
     """Raised when SQL references an internal Replay table."""
 
     def __init__(self, name: str) -> None:
+        """Initialize with the referenced internal table name."""
         self.name = name
         super().__init__(f"Cannot reference internal Replay table: {name!r}")

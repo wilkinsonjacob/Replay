@@ -51,6 +51,21 @@ class Debugger:
 
     _RESERVED_PATTERN = re.compile(r"stage_\d+")
 
+    _NUMERIC_TYPES = frozenset(
+        {
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "HUGEINT",
+            "FLOAT",
+            "DOUBLE",
+            "DECIMAL",
+            "NUMERIC",
+            "REAL",
+        }
+    )
+
     def __init__(
         self,
         *,
@@ -60,6 +75,7 @@ class Debugger:
         threads: int | None = None,
         spill_dir: Path | None = None,
     ) -> None:
+        """Initialize the debugger with an execution engine and planner."""
         if stage_cache is not None and stage_cache < 2:
             raise ValueError("The stage cache needs at least two slots for comparisons")
         self._stage_cache = stage_cache
@@ -106,7 +122,7 @@ class Debugger:
         self._closed = True
 
     def register(self, name: str, path: str | Path) -> None:
-        """Register a CSV or Parquet dataset"""
+        """Register a CSV or Parquet dataset."""
         self._ensure_open()
         self._validate_dataset_name(name)
 
@@ -146,10 +162,10 @@ class Debugger:
         registered: list[str] = []
 
         for file in sorted(directory.iterdir()):
-            if not file.is_file():
-                continue
-
-            if file.suffix.lower() not in self._SUPPORTED_EXTENSIONS:
+            if (
+                not file.is_file()
+                or file.suffix.lower() not in self._SUPPORTED_EXTENSIONS
+            ):
                 continue
 
             name = file.stem
@@ -202,6 +218,7 @@ class Debugger:
         return loaded
 
     def _evict(self, stage: Stage) -> None:
+        """Drop a cached stage table and any associated page-order index."""
         if self._indexed_stage == stage.id:
             self._engine.drop("_replay_page_order")
         self._engine.drop(stage.output_table)
@@ -224,6 +241,7 @@ class Debugger:
         return report
 
     def _calculate_report(self, current: StageResult, mode: str) -> Report:
+        """Compute the requested diagnostic report for a materialized stage."""
         stage_id = current.stage.id
         if mode == "profile":
             return operator_profile(self._engine, current)
@@ -336,6 +354,7 @@ class Debugger:
     def _page(
         self, result: StageResult, page: int, page_size: int, view: Exploration
     ) -> DataPage:
+        """Build a page of rows from a stage using the given exploration view."""
         total = result.row_count
         if view.filtered:
             source, parameters = view.source(result)
@@ -367,6 +386,7 @@ class Debugger:
         )
 
     def column_stats(self, stage_id: int, column: str, view: Exploration) -> str:
+        """Compute summary statistics and a value distribution for a column."""
         stage = self.get_stage(stage_id)
         if column not in stage.columns:
             raise ValueError(f"Unknown column: {column}")
@@ -385,18 +405,10 @@ class Debugger:
             "\nValue distribution",
         ]
         dtype = next((t for name, t in self.schema(stage_id) if name == column), "")
-        numeric = dtype.upper() in {
-            "TINYINT",
-            "SMALLINT",
-            "INTEGER",
-            "BIGINT",
-            "HUGEINT",
-            "FLOAT",
-            "DOUBLE",
-            "DECIMAL",
-            "NUMERIC",
-            "REAL",
-        } or dtype.upper().startswith("DECIMAL")
+        dtype_upper = dtype.upper()
+        numeric = dtype_upper in self._NUMERIC_TYPES or dtype_upper.startswith(
+            "DECIMAL"
+        )
         if count == 0:
             lines.append("No matching rows")
         elif (
@@ -420,27 +432,34 @@ class Debugger:
                 """,
                 [lo, span, *params],
             ).fetchall()
-            largest = max((n for _, n in buckets), default=1)
-            for bucket, n in buckets:
-                if bucket is None:
-                    continue
-                start = lo + span * bucket / 10
-                end = lo + span * (bucket + 1) / 10
-                bar = "█" * max(1, round(20 * n / largest))
-                lines.append(f"{bar:20} {n:>8,}   {start:g} – {end:g}")
+            items = [
+                (
+                    f"{lo + span * bucket / 10:g} – {lo + span * (bucket + 1) / 10:g}",
+                    n,
+                )
+                for bucket, n in buckets
+                if bucket is not None
+            ]
+            self._append_bars(lines, items)
         else:
             top = self._engine.execute(
                 f"SELECT {key}, count(*) {source} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 12",
                 params,
             ).fetchall()
-            largest = max((n for _, n in top), default=1)
-            for value, n in top:
-                bar = "█" * max(1, round(20 * n / largest))
-                label = "NULL" if value is None else value
-                lines.append(f"{bar:20} {n:>8,}   {label}")
+            items = [("NULL" if value is None else value, n) for value, n in top]
+            self._append_bars(lines, items)
         return "\n".join(lines)
 
+    @staticmethod
+    def _append_bars(lines: list[str], items: list[tuple[Any, int]]) -> None:
+        """Append formatted bar-chart rows for labeled counts."""
+        largest = max((n for _, n in items), default=1)
+        for label, n in items:
+            bar = "█" * max(1, round(20 * n / largest))
+            lines.append(f"{bar:20} {n:>8,}   {label}")
+
     def export_csv(self, stage_id: int, view: Exploration, path: Path) -> None:
+        """Export an exploration view of a stage to a new CSV file."""
         stage = self.get_stage(stage_id)
         sql, params = view.query(stage)
         with path.open("x", encoding="utf-8", newline="") as stream:
@@ -503,6 +522,7 @@ class Debugger:
         return result
 
     def __enter__(self) -> Self:
+        """Enter the debugger context manager."""
         self._ensure_open()
         return self
 
@@ -512,18 +532,19 @@ class Debugger:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        """Close the debugger when exiting the context manager."""
         self.close()
 
     def _ensure_open(self) -> None:
+        """Raise an error if the debugger has already been closed."""
         if self._closed:
             raise DebuggerClosedError("Debugger is closed")
 
     def _validate_dataset_name(self, name: str) -> None:
+        """Ensure a dataset name is not reserved or already registered."""
         normalized = name.lower()
 
-        if self._is_reserved_name(normalized) or (
-            normalized.startswith("main.") and self._is_reserved_name(normalized[5:])
-        ):
+        if self._is_reserved_name(normalized):
             raise ReservedDatasetNameError(f"Dataset name is reserved: {name!r}")
 
         if normalized in self._datasets:
@@ -609,9 +630,7 @@ class Debugger:
     def _validate_sources(self, sql: str) -> None:
         """Ensure SQL references only registered datasets."""
         for name in self._planner.sources(sql):
-            if self._is_reserved_name(name) or (
-                name.startswith("main.") and self._is_reserved_name(name[5:])
-            ):
+            if self._is_reserved_name(name):
                 raise InternalTableReferenceError(name)
 
             if name not in self._datasets:
@@ -619,8 +638,8 @@ class Debugger:
 
     @classmethod
     def _is_reserved_name(cls, name: str) -> bool:
-        """Determine whether a name belongs to Replay internals"""
-        normalized = name.lower()
+        """Determine whether a name belongs to Replay internals."""
+        normalized = name.lower().removeprefix("main.")
 
         return (
             normalized in cls._RESERVED_NAMES
