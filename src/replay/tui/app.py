@@ -345,13 +345,12 @@ class ReplayApp(App[None]):
 
             return display
 
-        label = (
-            "Column statistics"
-            if event.stats
-            else "Exporting CSV"
-            if event.export
-            else "Updating view"
-        )
+        if event.stats:
+            label = "Column statistics"
+        elif event.export:
+            label = "Exporting CSV"
+        else:
+            label = "Updating view"
         self._start_job(label, calculate)
 
     def _finish_job(self) -> None:

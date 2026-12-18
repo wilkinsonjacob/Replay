@@ -67,13 +67,32 @@ class DataMenu(ModalScreen[str | None]):
         title_lines = self.heading.count("\n") + 1
         return title_lines + len(self.actions) + 7
 
+    @staticmethod
+    def _fit_vertically(
+        *, height: int, cell_top: int, screen_h: int
+    ) -> tuple[int, int]:
+        """Return (y, height) so the menu never covers the anchored cell row."""
+        cell_bottom = cell_top + 1
+        space_below = max(screen_h - cell_bottom, 0)
+        space_above = max(cell_top, 0)
+        # Prefer below; otherwise open fully above. Shrink into the larger gap
+        # when the menu is taller than either side.
+        if height <= space_below:
+            return cell_bottom, height
+        if height <= space_above:
+            return cell_top - height, height
+        if space_above >= space_below and space_above > 0:
+            return 0, space_above
+        if space_below > 0:
+            return cell_bottom, space_below
+        return 0, height
+
     def on_mount(self) -> None:
         panel = self.query_one("#data-menu-panel")
         if self.anchor is None:
             panel.styles.visibility = "visible"
             return
         height = max(8, min(self._menu_height(), self.size.height))
-        panel.styles.max_height = height
         self._place(width=40, height=height)
         panel.styles.visibility = "visible"
 
@@ -81,31 +100,18 @@ class DataMenu(ModalScreen[str | None]):
         if self.anchor is None:
             return
         panel = self.query_one("#data-menu-panel")
-        screen_w, screen_h = max(self.size.width, 1), max(self.size.height, 1)
+        screen_w = max(self.size.width, 1)
+        screen_h = max(self.size.height, 1)
         width = min(width, screen_w)
         height = min(height, screen_h)
         cell_x, cell_top = self.anchor.x, self.anchor.y
-        cell_bottom = cell_top + 1
-        space_below = max(screen_h - cell_bottom, 0)
-        space_above = max(cell_top, 0)
         x = cell_x
-        # Prefer below; otherwise open fully above. Shrink into the gap so the
-        # selected cell is never covered when the menu is taller than the room.
-        if height <= space_below:
-            y = cell_bottom
-        elif height <= space_above:
-            y = cell_top - height
-        elif space_above >= space_below and space_above > 0:
-            height = space_above
-            y = 0
-        elif space_below > 0:
-            height = space_below
-            y = cell_bottom
-        else:
-            y = 0
         if x + width > screen_w:
             x = cell_x - width
         x = min(max(x, 0), screen_w - width)
+        y, height = self._fit_vertically(
+            height=height, cell_top=cell_top, screen_h=screen_h
+        )
         y = min(max(y, 0), screen_h - height)
         panel.styles.max_height = height
         panel.styles.offset = (x, y)
@@ -145,7 +151,7 @@ class FilterScreen(ModalScreen[Filter | None]):
         super().__init__(classes="data-dialog")
         self.column, self.dtype = column, dtype
 
-    def compose(self) -> ComposeResult:
+    def _comparisons(self) -> list[tuple[str, str]]:
         comparisons = [("Equals", "="), ("Does not equal", "!=")]
         if self.dtype == "VARCHAR":
             comparisons.extend(
@@ -172,14 +178,17 @@ class FilterScreen(ModalScreen[Filter | None]):
                 ]
             )
         comparisons.extend([("Is NULL", "is null"), ("Is not NULL", "is not null")])
+        return comparisons
+
+    def compose(self) -> ComposeResult:
+        date_like = self.dtype.startswith(("DATE", "TIMESTAMP"))
         with VerticalScroll():
             yield Static(
                 f"Filter {self.column} · {self.dtype}",
                 markup=False,
                 classes="dialog-title",
             )
-            yield Select(comparisons, value="=", allow_blank=False)
-            date_like = self.dtype.startswith(("DATE", "TIMESTAMP"))
+            yield Select(self._comparisons(), value="=", allow_blank=False)
             yield Input(
                 placeholder="YYYY-MM-DD" if date_like else "Value",
                 id="value",

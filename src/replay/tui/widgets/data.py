@@ -332,6 +332,68 @@ class DataView(Vertical):
     def on_data_table_cell_selected(self) -> None:
         self.action_explore("menu")
 
+    @staticmethod
+    def _menu_choices(
+        *,
+        column: str,
+        view: Exploration,
+        page: DataPage,
+        value: object,
+        text: str,
+    ) -> list[tuple[str, str]]:
+        choices = [("asc", "Sort ascending"), ("desc", "Sort descending")]
+        if view.sort:
+            choices.append(("unsort", "Restore original order"))
+        choices.append(("filter", "Filter by value…"))
+        if page.rows:
+            shown = "NULL" if value is None else text
+            if len(shown) > 32:
+                shown = shown[:29] + "…"
+            quoted = shown if value is None else f'"{shown}"'
+            choices.extend(
+                [
+                    ("keep", f"Keep only {quoted}"),
+                    ("exclude", f"Exclude {quoted}"),
+                    ("follow", "Follow value across compatible stages"),
+                    ("inspect", "Inspect cell"),
+                    ("copy", "Copy value"),
+                    ("row", "Copy row"),
+                ]
+            )
+        choices.extend(
+            [
+                ("name", "Copy column name"),
+                ("stats", "Column statistics"),
+                ("pin", "Unpin column" if column in view.pinned else "Pin column"),
+            ]
+        )
+        if len(page.columns) > 1:
+            choices.append(("hide", "Hide column"))
+        choices.extend(
+            [
+                ("columns", "Choose columns…"),
+                ("search", "Search data…"),
+                ("page", "Copy visible page"),
+                ("export", "Export matching rows to CSV…"),
+                ("reset", "Clear all"),
+            ]
+        )
+        return choices
+
+    @staticmethod
+    def _cell_anchor(table: PreviewTable, column_index: int) -> Offset:
+        # Anchor at the active cell's top; the menu opens below or fully above.
+        region = table.region
+        left = region.x
+        for index, ordered in enumerate(table.ordered_columns):
+            if index >= column_index:
+                break
+            left += ordered.get_render_width(table)
+        return Offset(
+            left - table.scroll_offset.x,
+            region.y + table.cursor_coordinate.row + 1 - table.scroll_offset.y,
+        )
+
     def action_explore(self, action: str | None) -> None:
         page = self._page
         if not page or not action:
@@ -362,62 +424,23 @@ class DataView(Vertical):
                 apply(replace(view, filters=(*view.filters, item)))
 
         if action == "menu":
-            choices = [("asc", "Sort ascending"), ("desc", "Sort descending")]
-            if view.sort:
-                choices.append(("unsort", "Restore original order"))
-            choices.append(("filter", "Filter by value…"))
-            if page.rows:
-                shown = "NULL" if value is None else text
-                if len(shown) > 32:
-                    shown = shown[:29] + "…"
-                quoted = shown if value is None else f'"{shown}"'
-                choices.extend(
-                    [
-                        ("keep", f"Keep only {quoted}"),
-                        ("exclude", f"Exclude {quoted}"),
-                        ("follow", "Follow value across compatible stages"),
-                        ("inspect", "Inspect cell"),
-                        ("copy", "Copy value"),
-                        ("row", "Copy row"),
-                    ]
-                )
-            choices.extend(
-                [
-                    ("name", "Copy column name"),
-                    ("stats", "Column statistics"),
-                    ("pin", "Unpin column" if column in view.pinned else "Pin column"),
-                ]
-            )
-            if len(page.columns) > 1:
-                choices.append(("hide", "Hide column"))
-            choices.extend(
-                [
-                    ("columns", "Choose columns…"),
-                    ("search", "Search data…"),
-                    ("page", "Copy visible page"),
-                    ("export", "Export matching rows to CSV…"),
-                    ("reset", "Clear all"),
-                ]
-            )
             heading = f"{column} · {dtype}"
             if page.rows:
                 heading += f"\n{text[:80]}"
-            region = table.region
-            cursor = table.cursor_coordinate
-            left = region.x
-            for column_index, ordered in enumerate(table.ordered_columns):
-                if column_index >= index:
-                    break
-                left += ordered.get_render_width(table)
-            # Anchor at the active cell's top; the menu opens below or fully above.
-            anchor = Offset(
-                left - table.scroll_offset.x,
-                region.y + cursor.row + 1 - table.scroll_offset.y,
+            choices = self._menu_choices(
+                column=column,
+                view=view,
+                page=page,
+                value=value,
+                text=text,
             )
             self.app.push_screen(
-                DataMenu(heading, choices, anchor=anchor), self.action_explore
+                DataMenu(heading, choices, anchor=self._cell_anchor(table, index)),
+                self.action_explore,
             )
-        elif action == "reset":
+            return
+
+        if action == "reset":
             apply(Exploration())
         elif action == "search":
             self.app.push_screen(
@@ -429,9 +452,10 @@ class DataView(Vertical):
         elif action == "filter":
             self.app.push_screen(FilterScreen(column, dtype), add_filter)
         elif action in ("keep", "exclude", "follow"):
-            op = "is null" if value is None else "="
-            if action == "exclude":
-                op = "is not null" if value is None else "!="
+            if value is None:
+                op = "is not null" if action == "exclude" else "is null"
+            else:
+                op = "!=" if action == "exclude" else "="
             item = Filter(column, op, value)
             if action == "follow":
                 apply(replace(view, follow=(item, dtype), paused=False))
@@ -446,11 +470,10 @@ class DataView(Vertical):
                 )
             )
         elif action == "pin":
-            pins = (
-                tuple(c for c in view.pinned if c != column)
-                if column in view.pinned
-                else (*view.pinned, column)
-            )
+            if column in view.pinned:
+                pins = tuple(c for c in view.pinned if c != column)
+            else:
+                pins = (*view.pinned, column)
             apply(replace(view, pinned=pins))
         elif action == "hide":
             columns((*view.hidden, column))
