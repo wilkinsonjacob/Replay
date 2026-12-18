@@ -1,8 +1,6 @@
 """Concurrent extraction using independent connectors and shared accounting."""
 
-import os
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import replace
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Event, Lock
@@ -11,9 +9,9 @@ from replay.connectors.base import Connector
 from replay.connectors.exceptions import (
     ConnectorClosedError,
     ExtractionCancelledError,
-    ExtractionError,
     ExtractionLimitError,
 )
+from replay.connectors.manager import _clamp_request, _cleanup_run, _validate_result
 from replay.connectors.models import (
     ExtractionLimits,
     ExtractionRequest,
@@ -44,6 +42,7 @@ def extract_concurrently(
     results: dict[int, ExtractionResult] = {}
 
     def fail(exc: BaseException) -> None:
+        """Record the first error and signal all workers to stop."""
         nonlocal first_error
         with lock:
             if first_error is None:
@@ -51,6 +50,7 @@ def extract_concurrently(
             stop.set()
 
     def account(index: int, rows: int, size: int) -> None:
+        """Update shared row and byte totals and enforce run-wide limits."""
         nonlocal first_error
         with lock:
             counts[index] = (rows, size)
@@ -68,28 +68,12 @@ def extract_concurrently(
                 stop.set()
 
     def run(index: int) -> ExtractionResult:
+        """Execute a single table extraction on an independent worker."""
         request = requests[index]
-        effective = replace(
-            request,
-            limits=replace(
-                request.limits,
-                batch_size=min(request.limits.batch_size, limits.batch_size),
-                max_rows_per_table=min(
-                    request.limits.max_rows_per_table, limits.max_rows_per_table
-                ),
-                max_total_rows=min(
-                    request.limits.max_total_rows, limits.max_total_rows
-                ),
-                max_total_bytes=min(
-                    request.limits.max_total_bytes, limits.max_total_bytes
-                ),
-                timeout_seconds=min(
-                    request.limits.timeout_seconds, limits.timeout_seconds
-                ),
-            ),
-        )
+        effective = _clamp_request(request, limits)
 
         def progress(event: ExtractionProgress) -> None:
+            """Update shared accounting and forward progress to the caller."""
             account(index, event.rows_fetched, event.bytes_written)
             if on_progress is not None:
                 with callback_lock:
@@ -102,30 +86,14 @@ def extract_concurrently(
                 result = worker.extract(
                     effective, paths[index], on_progress=progress, cancel_event=stop
                 )
-            path = paths[index]
-            if result.table != request.table or result.path != path:
-                raise ExtractionError(
-                    "Connector returned an unexpected extraction result"
-                )
-            if not path.is_file() or path.is_symlink():
-                raise ExtractionError("Connector did not create a regular output file")
-            actual_bytes = path.stat().st_size
-            if result.size_bytes != actual_bytes:
-                raise ExtractionError("Connector reported an incorrect output size")
-            if result.row_count > effective.limits.max_rows_per_table:
-                raise ExtractionLimitError(
-                    "max_rows_per_table",
-                    effective.limits.max_rows_per_table,
-                    result.row_count,
-                )
-            if result.row_count > effective.limits.max_total_rows:
-                raise ExtractionLimitError(
-                    "max_total_rows", effective.limits.max_total_rows, result.row_count
-                )
-            if actual_bytes > effective.limits.max_total_bytes:
-                raise ExtractionLimitError(
-                    "max_total_bytes", effective.limits.max_total_bytes, actual_bytes
-                )
+            actual_bytes = _validate_result(
+                request,
+                paths[index],
+                result,
+                max_rows_per_table=effective.limits.max_rows_per_table,
+                max_total_rows=effective.limits.max_total_rows,
+                max_total_bytes=effective.limits.max_total_bytes,
+            )
             account(index, result.row_count, actual_bytes)
             return result
         except BaseException as exc:
@@ -161,14 +129,5 @@ def extract_concurrently(
             raise ExtractionCancelledError("Extraction was cancelled")
         return tuple(results[index] for index in range(len(requests)))
     except BaseException as exc:
-        for path in reversed(paths):
-            try:
-                if os.path.lexists(path):
-                    path.unlink()
-            except OSError as cleanup_error:
-                exc.add_note(f"Failed to remove run output {path}: {cleanup_error}")
-        try:
-            directory.rmdir()
-        except OSError as cleanup_error:
-            exc.add_note(f"Failed to remove run directory {directory}: {cleanup_error}")
+        _cleanup_run(directory, paths, exc)
         raise

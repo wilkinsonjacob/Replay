@@ -31,6 +31,7 @@ class ExtractionProgress:
     message: str | None = None
 
     def __post_init__(self) -> None:
+        """Validate non-negative progress counters and bounds."""
         values = {
             "rows_fetched": self.rows_fetched,
             "batches_fetched": self.batches_fetched,

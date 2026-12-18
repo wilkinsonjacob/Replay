@@ -38,9 +38,13 @@ from replay.connectors.progress import (
 class TeradataConnection(Protocol):
     """Interface for a Teradata database connection."""
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Close the database connection."""
+        ...
 
-    def cursor(self) -> Any: ...  # noqa: ANN401
+    def cursor(self) -> Any:  # noqa: ANN401
+        """Open a new database cursor."""
+        ...
 
 
 class TeradataDriver(Protocol):
@@ -49,10 +53,13 @@ class TeradataDriver(Protocol):
     def connect(
         self,
         **kwargs: object,
-    ) -> TeradataConnection: ...
+    ) -> TeradataConnection:
+        """Open a connection to Teradata."""
+        ...
 
 
 def _keyring_credentials(service: str, key: str, key2: str) -> tuple[str, str]:
+    """Load Teradata username and password from the system keyring."""
     try:
         keyring = import_module("keyring")
     except (ImportError, OSError):
@@ -75,6 +82,7 @@ def _keyring_credentials(service: str, key: str, key2: str) -> tuple[str, str]:
 def _load_credentials(
     *, secret_name: str, service: str, key: str, key2: str
 ) -> tuple[str, str]:
+    """Load Teradata credentials from AWS Secrets Manager or the keyring."""
     try:
         client = import_module("boto3").client("secretsmanager")
         response = client.get_secret_value(SecretId=secret_name)
@@ -103,7 +111,7 @@ class TeradataConfig:
     service: str = "teradata"
 
     def __post_init__(self) -> None:
-
+        """Validate Teradata configuration fields."""
         if self.host is not None and not self.host.strip():
             raise ConnectorConfigurationError("Teradata host cannot be empty")
 
@@ -214,27 +222,28 @@ class TeradataConnector(Connector):
     """Connector for Teradata database sources."""
 
     def __init__(self, config: TeradataConfig) -> None:
-
+        """Initialize the Teradata connector with its configuration."""
         self._config = config
 
         self._connection: TeradataConnection | None = None
 
     @property
     def name(self) -> str:
-
+        """Return the connector's source type."""
         return "teradata"
 
     @property
     def connected(self) -> bool:
-
+        """Return whether the connector is connected."""
         return self._connection is not None
 
     @property
     def config(self) -> TeradataConfig:
-
+        """Return the connector's Teradata configuration."""
         return self._config
 
     def new_worker(self) -> "TeradataConnector":
+        """Return an independent, disconnected connector for concurrent work."""
         return TeradataConnector(self._config)
 
     def connect(self) -> None:
@@ -287,6 +296,7 @@ class TeradataConnector(Connector):
         result: ExtractionResult | None = None
 
         def emit(status: ExtractionStatus, message: str | None = None) -> None:
+            """Report extraction progress if a callback is registered."""
             if on_progress is not None:
                 on_progress(
                     ExtractionProgress(
@@ -301,17 +311,20 @@ class TeradataConnector(Connector):
                 )
 
         def check() -> None:
+            """Check for cancellation and extraction timeout."""
             self._check_cancelled(cancel_event)
             if perf_counter() - started > request.limits.timeout_seconds:
                 raise ExtractionTimeoutError("Teradata extraction timed out")
 
         def check_size(value: int) -> None:
+            """Raise an error if the output file exceeds the byte limit."""
             if value > request.limits.max_total_bytes:
                 raise ExtractionLimitError(
                     "max_total_bytes", request.limits.max_total_bytes, value
                 )
 
         def emit_failure(status: ExtractionStatus, exc: BaseException) -> None:
+            """Report a terminal failure status without masking the original error."""
             try:
                 emit(status, str(exc))
             except Exception:
@@ -415,9 +428,6 @@ class TeradataConnector(Connector):
                     cursor.close()
         except ExtractionCancelledError as exc:
             emit_failure(ExtractionStatus.CANCELLED, exc)
-            raise
-        except ExtractionError as exc:
-            emit_failure(ExtractionStatus.FAILED, exc)
             raise
         except ConnectorError as exc:
             emit_failure(ExtractionStatus.FAILED, exc)

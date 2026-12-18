@@ -40,6 +40,8 @@ _ALLOWED_EXPRESSIONS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class ExtractionQuery:
+    """Hold a parameterized extraction SQL query."""
+
     sql: str
     parameters: tuple[date, ...] = ()
 

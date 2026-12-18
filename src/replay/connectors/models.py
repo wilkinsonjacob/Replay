@@ -11,6 +11,7 @@ class TableReference:
     schema: str | None = None
 
     def __post_init__(self) -> None:
+        """Validate table and schema names."""
         if not self.name.strip():
             raise ValueError("Table name cannot be empty")
 
@@ -35,6 +36,7 @@ class DateWindow:
     until: date
 
     def __post_init__(self) -> None:
+        """Validate that the start date does not follow the end date."""
         if self.since > self.until:
             raise ValueError("Start date cannot be after end date")
 
@@ -57,6 +59,7 @@ class ExtractionLimits:
     timeout_seconds: int = 300
 
     def __post_init__(self) -> None:
+        """Validate that all limit fields are positive integers."""
         values = {
             "batch_size": self.batch_size,
             "max_rows_per_table": self.max_rows_per_table,
@@ -85,6 +88,7 @@ class ExtractionRequest:
     limits: ExtractionLimits = field(default_factory=ExtractionLimits)
 
     def __post_init__(self) -> None:
+        """Validate extraction filters and full-table settings."""
         if not isinstance(self.full_table, bool):
             raise ValueError("full_table must be a boolean")
 
@@ -124,6 +128,7 @@ class ExtractionResult:
     elapsed_seconds: float
 
     def __post_init__(self) -> None:
+        """Validate non-negative result metrics."""
         if self.row_count < 0:
             raise ValueError("Row count cannot be negative")
 

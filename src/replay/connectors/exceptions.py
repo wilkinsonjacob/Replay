@@ -27,6 +27,7 @@ class ExtractionLimitError(ExtractionError):
         maximum: int,
         actual: int,
     ) -> None:
+        """Initialize the limit error."""
         self.limit = limit
         self.maximum = maximum
         self.actual = actual
@@ -46,6 +47,7 @@ class TableNotFoundError(ConnectorError):
     """A requested source table could not be found."""
 
     def __init__(self, table: TableReference) -> None:
+        """Initialize the table-not-found error."""
         self.table = table
 
         super().__init__(f"Source table not found: {table.qualified_name}")
