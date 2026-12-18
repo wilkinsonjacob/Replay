@@ -404,9 +404,15 @@ class DataView(Vertical):
                 heading += f"\n{text[:80]}"
             region = table.region
             cursor = table.cursor_coordinate
+            left = region.x
+            for column_index, ordered in enumerate(table.ordered_columns):
+                if column_index >= index:
+                    break
+                left += ordered.get_render_width(table)
+            # Anchor just under the active cell; the menu clamps itself on screen.
             anchor = Offset(
-                region.x + min(index * 12, max(region.width - 40, 0)),
-                region.y + cursor.row + 2,
+                left - table.scroll_offset.x,
+                region.y + cursor.row + 2 - table.scroll_offset.y,
             )
             self.app.push_screen(
                 DataMenu(heading, choices, anchor=anchor), self.action_explore

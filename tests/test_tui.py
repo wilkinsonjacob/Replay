@@ -1846,6 +1846,23 @@ async def test_cell_actions_and_columns(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
+async def test_explore_menu_stays_on_screen(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger, page_size=20)
+    async with app.run_test(size=(70, 22)) as pilot:
+        table = app.query_one("#data-table", DataTable)
+        await pilot.press("enter")
+        table.move_cursor(row=table.row_count - 1, column=len(table.columns) - 1)
+        await pilot.press("enter")
+        await pilot.pause()
+        panel = app.screen.query_one("#data-menu-panel")
+        region = panel.region
+        assert region.x >= 0 and region.y >= 0
+        assert region.right <= app.size.width
+        assert region.bottom <= app.size.height
+        await pilot.press("escape")
+
+
+@pytest.mark.asyncio
 async def test_filter_no_matches_and_remove(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     async with app.run_test(size=(80, 24)) as pilot:

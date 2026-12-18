@@ -36,10 +36,29 @@ class DataMenu(ModalScreen[str | None]):
     def on_mount(self) -> None:
         if self.anchor is None:
             return
+        # Shrink before the first layout so short terminals keep every option
+        # reachable instead of drawing the panel off-screen.
+        self.query_one("#data-menu-panel").styles.max_height = max(
+            8, self.size.height - 1
+        )
+        self.call_after_refresh(self._place)
+
+    def _place(self) -> None:
+        if self.anchor is None:
+            return
         panel = self.query_one("#data-menu-panel")
-        # Keep the menu near the cell/header that opened it.
-        x = min(max(self.anchor.x, 0), max(0, self.size.width - 40))
-        y = min(max(self.anchor.y, 0), max(0, self.size.height - 12))
+        screen_w, screen_h = max(self.size.width, 1), max(self.size.height, 1)
+        width = min(max(panel.outer_size.width, 1), screen_w)
+        height = min(max(panel.outer_size.height, 1), screen_h)
+        x = self.anchor.x
+        y = self.anchor.y
+        # Prefer opening beside the cell; flip left/up when near the edges.
+        if x + width > screen_w:
+            x = self.anchor.x - width
+        if y + height > screen_h:
+            y = self.anchor.y - height
+        x = min(max(x, 0), screen_w - width)
+        y = min(max(y, 0), screen_h - height)
         panel.styles.offset = (x, y)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
