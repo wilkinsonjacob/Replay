@@ -1318,11 +1318,17 @@ async def test_background_navigation(tui_debugger: Debugger) -> None:
                 await pilot.press("2")
                 assert started.is_set()
                 assert app.selected_stage_id == 1
+                popup = app.query_one("#stage-loading")
+                assert not popup.display
+                await pilot.pause(0.3)
+                assert popup.display
+                assert app.query_one(StageNavigator).selected_stage_id == 2
                 assert app.query_one(TabbedContent).active == "sql-tab"
                 app.select_stage(3)
             finally:
                 release.set()
             await wait_for_stage(app, 3)
+            assert not popup.display
 
 
 @pytest.mark.asyncio

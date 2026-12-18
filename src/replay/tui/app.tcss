@@ -3,6 +3,17 @@ Screen {
     background: $surface;
 }
 
+#stage-loading {
+    display: none;
+    position: absolute;
+    offset: 0 40%;
+    width: 100%;
+    height: auto;
+    border: round $accent;
+    background: $panel;
+    text-align: center;
+}
+
 Header {
     dock: top;
 }

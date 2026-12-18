@@ -89,6 +89,7 @@ class ReplayApp(App[None]):
                         yield MetricsView(id="metrics-view")
                     with TabPane("4 Schema", id="schema-tab"):
                         yield SchemaView(id="schema-view")
+                yield Static(id="stage-loading")
         yield Static("No execution loaded", id="status-bar")
         yield Footer(show_command_palette=False)
 
@@ -133,6 +134,10 @@ class ReplayApp(App[None]):
         result = debugger.result
         if result is None:
             return
+        navigator = self.query_one(StageNavigator)
+        if result.planned_stages:
+            with navigator.prevent(OptionList.OptionHighlighted):
+                navigator.reveal(stage_id)
         if self._job is not None:
             self._pending = stage_id
             return
@@ -145,6 +150,15 @@ class ReplayApp(App[None]):
                 f"Loading stage {stage_id:02d}",
                 lambda: self._read_stage(debugger, stage_id),
             )
+            job = self._job
+
+            def show_loading() -> None:
+                if job is self._job and job and not job.done() and not self._cancelling:
+                    popup = self.query_one("#stage-loading", Static)
+                    popup.update(self._busy)
+                    popup.display = True
+
+            self.set_timer(0.25, show_loading)
             return
         self._read_stage(debugger, stage_id)()
 
@@ -178,6 +192,7 @@ class ReplayApp(App[None]):
             self.set_timer(0.03, self._finish_job)
             return
         self._job = None
+        self.query_one("#stage-loading").display = False
         self._busy = ""
         self.query_one(MetricsView).disabled = False
         self._update_status()
@@ -202,6 +217,7 @@ class ReplayApp(App[None]):
             return
         self._pending = None
         self._cancelling = True
+        self.query_one("#stage-loading").display = False
         self._busy = "Cancelling"
         self._update_status()
         self._job.cancel()
