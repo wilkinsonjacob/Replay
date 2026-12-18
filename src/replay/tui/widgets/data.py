@@ -1,16 +1,42 @@
 from rich.style import Style
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
+from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.widgets import Button, DataTable, Static
 
 from replay.models import DataPage
+from replay.tui.screens.find import FindScreen
+
+
+class RecordScreen(ModalScreen[None]):
+    BINDINGS = [("escape", "dismiss", "Close")]
+    DEFAULT_CSS = """
+    RecordScreen { align: center middle; }
+    RecordScreen VerticalScroll {
+        width: 90%; height: 90%; background: $surface;
+        border: round $primary; padding: 0 1;
+    }
+    """
+
+    def __init__(self, page: DataPage, row: int) -> None:
+        super().__init__()
+        self.record = Text(
+            f"Row {page.offset + row + 1:,} · Esc to close\n", style="bold"
+        )
+        for name, value in zip(page.columns, page.rows[row], strict=True):
+            self.record.append(f"\n{name}  ", style="bold cyan")
+            self.record.append(DataView._format_value(value))
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            yield Static(self.record, id="record")
 
 
 class PreviewTable(DataTable[Text]):
-    """Render only visible cells for wide, single-line, row-cursor previews."""
+    """Render only visible cells for wide, single-line previews."""
 
     def _render_line(self, y: int, x1: int, x2: int, base_style: Style) -> Strip:
         # Textual normally renders every cell before cropping the row.
@@ -35,8 +61,8 @@ class PreviewTable(DataTable[Text]):
                     index,
                     style,
                     width,
-                    cursor=row == self.cursor_coordinate.row,
-                    hover=row == self.hover_coordinate.row,
+                    cursor=(row, index) == self.cursor_coordinate,
+                    hover=(row, index) == self.hover_coordinate,
                 )
                 segments.extend(cell[0])
             left += width
@@ -65,11 +91,30 @@ class DataView(Vertical):
         return self._page
 
     def compose(self) -> ComposeResult:
-        yield PreviewTable(id="data-table", zebra_stripes=True, cursor_type="row")
+        yield PreviewTable(id="data-table", zebra_stripes=True, cursor_type="cell")
         with Horizontal(id="pagination"):
             yield Button("p ‹ Prev", id="previous-page", disabled=True, compact=True)
             yield Static("No data", id="page-label")
             yield Button("Next › n", id="next-page", disabled=True, compact=True)
+
+    def find_column(self) -> None:
+        page = self._page
+        if not page:
+            return
+        table = self.query_one(PreviewTable)
+
+        def select(column: int | None) -> None:
+            if column is not None and self._page is page:
+                table.focus()
+                table.move_cursor(column=column, animate=False)
+
+        self.app.push_screen(
+            FindScreen("Find column", dict(enumerate(page.columns))), select
+        )
+
+    def on_data_table_cell_selected(self, event: DataTable.CellSelected) -> None:
+        if self._page:
+            self.app.push_screen(RecordScreen(self._page, event.coordinate.row))
 
     def load(self, page: DataPage) -> None:
         self._page = page

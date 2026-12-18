@@ -1564,6 +1564,21 @@ async def test_narrow_stage_picker(tui_debugger: Debugger) -> None:
 
 
 @pytest.mark.asyncio
+async def test_column_and_record(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+f", *"pass", "enter")
+        table = app.query_one("#data-table", DataTable)
+        assert table.has_focus and table.cursor_column == 2
+        await pilot.press("down", "enter")
+        content = str(app.screen.query_one("#record", Static).content)
+        assert "passengers" in content and "flight_id" in content
+        assert str(table.get_cell_at(table.cursor_coordinate)) in content
+        await pilot.press("escape")
+        assert table.has_focus and table.cursor_row == 1
+
+
+@pytest.mark.asyncio
 async def test_find_stage(tui_debugger: Debugger) -> None:
     app = ReplayApp(tui_debugger)
     async with app.run_test() as pilot:
