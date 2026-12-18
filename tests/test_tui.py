@@ -1859,7 +1859,7 @@ async def test_explore_menu_stays_on_screen(tui_debugger: Debugger) -> None:
         assert region.x >= 0 and region.y >= 0
         assert region.right <= app.size.width
         assert region.bottom <= app.size.height
-        assert float(panel.styles.opacity) == 1
+        assert panel.styles.visibility == "visible"
         await pilot.press("escape")
 
 
@@ -1873,10 +1873,10 @@ async def test_explore_menu_does_not_jump_from_bottom(
         await pilot.press("enter")
         table.move_cursor(row=table.row_count - 1, column=0)
         await pilot.press("enter")
-        await pilot.pause()
         panel = app.screen.query_one("#data-menu-panel")
         first = panel.styles.offset
-        assert float(panel.styles.opacity) == 1
+        assert panel.styles.visibility == "visible"
+        assert (first.x.value, first.y.value) != (0, 0)
         await pilot.pause()
         assert panel.styles.offset == first
         await pilot.press("escape")

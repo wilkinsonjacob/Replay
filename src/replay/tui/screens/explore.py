@@ -25,6 +25,8 @@ class DataMenu(ModalScreen[str | None]):
         padding: 0 1;
         border: round $primary;
         background: $surface;
+        /* Hidden until on_mount places it — avoids a top-left flash. */
+        visibility: hidden;
     }
     DataMenu .dialog-title {
         text-style: bold;
@@ -58,27 +60,28 @@ class DataMenu(ModalScreen[str | None]):
             )
             yield Static("↑↓ Select   Enter Apply   Esc Cancel", classes="dialog-hint")
 
+    def _menu_height(self) -> int:
+        # Title + one row per action + hint + border — matches the laid-out size
+        # closely enough that we can place once with no second-pass jump.
+        title_lines = self.heading.count("\n") + 1
+        return title_lines + len(self.actions) + 3
+
     def on_mount(self) -> None:
+        panel = self.query_one("#data-menu-panel")
+        if self.anchor is None:
+            panel.styles.visibility = "visible"
+            return
+        height = max(8, min(self._menu_height(), self.size.height - 1, 28))
+        panel.styles.max_height = height
+        self._place(width=40, height=height)
+        panel.styles.visibility = "visible"
+
+    def _place(self, *, width: int = 40, height: int) -> None:
         if self.anchor is None:
             return
-        panel = self.query_one("#data-menu-panel")
-        # Cap height, stay invisible until the real size is known, then place
-        # once — an early estimate-based place jumps downward on bottom cells.
-        panel.styles.max_height = max(8, self.size.height - 1)
-        panel.styles.opacity = 0
-        self.call_after_refresh(self._reveal)
-
-    def _reveal(self) -> None:
-        self._place()
-        self.query_one("#data-menu-panel").styles.opacity = 1
-
-    def _place(self) -> None:
-        if self.anchor is None:
-            return
-        panel = self.query_one("#data-menu-panel")
         screen_w, screen_h = max(self.size.width, 1), max(self.size.height, 1)
-        width = min(max(panel.outer_size.width, 40), screen_w)
-        height = min(max(panel.outer_size.height, 1), screen_h)
+        width = min(width, screen_w)
+        height = min(height, screen_h)
         x = self.anchor.x
         y = self.anchor.y
         # Prefer opening beside the cell; flip left/up when near the edges.
@@ -88,7 +91,7 @@ class DataMenu(ModalScreen[str | None]):
             y = self.anchor.y - height
         x = min(max(x, 0), screen_w - width)
         y = min(max(y, 0), screen_h - height)
-        panel.styles.offset = (x, y)
+        self.query_one("#data-menu-panel").styles.offset = (x, y)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option_id)
