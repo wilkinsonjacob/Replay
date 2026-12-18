@@ -47,7 +47,7 @@ class Settings:
 class SettingsScreen(ModalScreen[None]):
     BINDINGS = [("escape", "dismiss", "Cancel")]
     DEFAULT_CSS = """
-    SettingsScreen { align: center middle; }
+    SettingsScreen { align: center middle; background: transparent; }
     SettingsScreen VerticalScroll {
         width: 52; max-width: 95%; height: auto; max-height: 95%;
         background: $surface; border: round $primary; padding: 0 2;

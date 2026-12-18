@@ -14,7 +14,7 @@ class HelpScreen(ModalScreen[None]):
     DEFAULT_CSS = """
     HelpScreen {
         align: center middle;
-        background: $background 70%;
+        background: transparent;
     }
     
     #help-dialog {

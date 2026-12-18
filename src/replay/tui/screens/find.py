@@ -14,7 +14,7 @@ class FindScreen(ModalScreen[int | None]):
         Binding("down", "move(1)", priority=True),
     ]
     DEFAULT_CSS = """
-    FindScreen { align: center middle; }
+    FindScreen { align: center middle; background: transparent; }
     FindScreen Vertical {
         width: 76; max-width: 95%; height: 18; max-height: 95%;
         background: $surface; border: round $primary;

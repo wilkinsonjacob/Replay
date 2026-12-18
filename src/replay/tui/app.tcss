@@ -147,8 +147,8 @@ TabPane {
     align: center middle;
 }
 
-/* Keep the Data grid visible behind exploration popups. */
-FilterScreen, DataMenu, DataPrompt, ColumnsScreen, DataDetail {
+/* Keep the app visible behind every modal popup. */
+ModalScreen {
     background: transparent;
 }
 
