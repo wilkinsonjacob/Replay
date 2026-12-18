@@ -56,6 +56,7 @@ class ReplayApp(App[None]):
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._job: Future[Callable[[], None]] | None = None
         self._pending: int | None = None
+        self._loading_stage: int | None = None
         self._navigation: Timer | None = None
         self._cancelling = False
         self._busy = ""
@@ -138,7 +139,7 @@ class ReplayApp(App[None]):
             self._navigation.stop()
             self._navigation = None
 
-    def select_stage(self, stage_id: int) -> None:
+    def select_stage(self, stage_id: int, *, background: bool = False) -> None:
         """Select a stage and refresh the inspector."""
         self._stop_navigation()
         debugger = self._debugger
@@ -148,17 +149,18 @@ class ReplayApp(App[None]):
         if result is None:
             return
         navigator = self.query_one(StageNavigator)
-        if result.planned_stages:
+        if background or result.planned_stages:
             with navigator.prevent(OptionList.OptionHighlighted):
                 navigator.reveal(stage_id)
         if self._job is not None:
-            self._pending = stage_id
+            self._pending = None if stage_id == self._loading_stage else stage_id
             return
         if (
-            result.planned_stages
+            (background or result.planned_stages)
             and stage_id != self._selected_stage_id
             and self._selected_stage_id is not None
         ):
+            self._loading_stage = stage_id
             self._start_job(
                 f"Loading stage {stage_id:02d}",
                 lambda: self._cached_stage(debugger, stage_id),
@@ -168,7 +170,8 @@ class ReplayApp(App[None]):
             def show_loading() -> None:
                 if job is self._job and job and not job.done() and not self._cancelling:
                     popup = self.query_one("#stage-loading", Static)
-                    popup.update(self._busy)
+                    target = self._pending or stage_id
+                    popup.update(f"Loading stage {target:02d}  |  Esc to cancel")
                     popup.display = True
 
             self.set_timer(0.25, show_loading)
@@ -204,6 +207,8 @@ class ReplayApp(App[None]):
                 self._debugger.interrupt()
             self.set_timer(0.03, self._finish_job)
             return
+        stage_load = self._loading_stage is not None
+        self._loading_stage = None
         self._job = None
         self.query_one("#stage-loading").display = False
         self._busy = ""
@@ -213,7 +218,7 @@ class ReplayApp(App[None]):
             return
         if self._pending is not None:
             stage_id, self._pending = self._pending, None
-            self.select_stage(stage_id)
+            self.select_stage(stage_id, background=True)
             return
         if self._cancelling:
             if self._selected_stage_id is not None:
@@ -223,7 +228,8 @@ class ReplayApp(App[None]):
         try:
             job.result()()
         except Exception as exc:
-            self._notify_error("Inspection failed", exc)
+            title = "Stage selection failed" if stage_load else "Inspection failed"
+            self._notify_error(title, exc)
             if self._selected_stage_id is not None:
                 self.query_one(StageNavigator).reveal(self._selected_stage_id)
 
@@ -349,6 +355,9 @@ class ReplayApp(App[None]):
             return
         self._stop_navigation()
         self._pending = None
+        popup = self.query_one("#stage-loading", Static)
+        if popup.display:
+            popup.update(f"Loading stage {stage_id:02d}  |  Esc to cancel")
         if stage_id == self._selected_stage_id and self._job is None:
             return
 
@@ -356,13 +365,7 @@ class ReplayApp(App[None]):
 
     def _navigate(self, stage_id: int) -> None:
         self._navigation = None
-        try:
-            self.select_stage(stage_id)
-        except ReplayError as exc:
-            self._notify_error("Stage selection failed", exc)
-
-            if self._selected_stage_id is not None:
-                self.query_one(StageNavigator).reveal(self._selected_stage_id)
+        self.select_stage(stage_id, background=True)
 
     def on_data_view_page_requested(
         self,
@@ -430,9 +433,7 @@ class ReplayApp(App[None]):
             Operation.UNION: "2 SQL to compare union inputs",
         }
         hints = {
-            "data-tab": guidance.get(
-                self._operation, "↑ ↓  Move through stages"
-            )
+            "data-tab": guidance.get(self._operation, "↑ ↓  Move through stages")
             if self._operation
             else "",
             "sql-tab": "Green lines show changes",

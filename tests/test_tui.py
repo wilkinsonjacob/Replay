@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from unittest.mock import PropertyMock, patch
 
 import pytest
@@ -419,7 +419,7 @@ async def test_app_stage_navigation_event(
 ) -> None:
     app = ReplayApp(tui_debugger)
 
-    async with app.run_test() as pilot:
+    async with app.run_test():
         navigator = app.query_one(StageNavigator)
 
         navigator.highlighted = 2
@@ -632,14 +632,16 @@ async def test_app_pagination_preserves_stage(
         page_size=2,
     )
 
-    async with app.run_test():
+    async with app.run_test() as pilot:
         app.select_stage(2)
         app.load_page(2)
 
         assert app.selected_stage_id == 2
 
+        await pilot.press("2")
         assert app.query_one(SQLView).sql == (tui_debugger.get_stage(2).stage.sql)
 
+        await pilot.press("4")
         assert app.query_one(SchemaView).schema == (tui_debugger.schema(2))
 
 
@@ -1516,3 +1518,20 @@ async def test_stage_cache_lifetime(tui_debugger: Debugger) -> None:
             assert page.call_count == 1
             app.load_execution()
             assert page.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_navigation_reads_off_ui_thread(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    threads: list[int] = []
+    original = tui_debugger.get_stage
+
+    def record(stage_id: int) -> StageResult:
+        threads.append(get_ident())
+        return original(stage_id)
+
+    async with app.run_test() as pilot:
+        with patch.object(tui_debugger, "get_stage", side_effect=record):
+            await pilot.press("down")
+            await wait_for_stage(app, 2)
+            assert threads and get_ident() not in threads
