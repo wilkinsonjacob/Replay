@@ -2242,3 +2242,62 @@ async def test_edit_and_fork_compare_keep_and_adopt(tmp_path: Path) -> None:
             await pilot.pause()
             assert db.result is not None and db.result.original_sql == forked
             assert db.result.stages[-1].row_count == 1
+
+
+@pytest.mark.asyncio
+async def test_edit_sql_syntax_highlighting_toggle(tmp_path: Path) -> None:
+    items = tmp_path / "items.csv"
+    items.write_text("id,val\n1,10\n", encoding="utf-8")
+    with Debugger() as db:
+        db.register("items", items)
+        db.run("SELECT id, val FROM items")
+        app = ReplayApp(db)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("e")
+            await pilot.pause()
+            assert isinstance(app.screen, EditSqlScreen)
+            editor = app.screen.query_one("#fork-sql-input", TextArea)
+            toggle = app.screen.query_one("#toggle-highlight", Button)
+            assert editor.language == "sql"
+            assert str(toggle.label) == "Syntax: On"
+            assert not toggle.disabled
+
+            await pilot.click("#toggle-highlight")
+            await pilot.pause()
+            assert editor.language is None
+            assert str(toggle.label) == "Syntax: Off"
+            assert app.focused is editor
+
+            await pilot.press("ctrl+l")
+            await pilot.pause()
+            assert editor.language == "sql"
+            assert str(toggle.label) == "Syntax: On"
+            assert app.focused is editor
+
+
+@pytest.mark.asyncio
+async def test_edit_sql_syntax_highlighting_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        TextArea, "available_languages", property(lambda _self: set[str]())
+    )
+    items = tmp_path / "items.csv"
+    items.write_text("id,val\n1,10\n", encoding="utf-8")
+    with Debugger() as db:
+        db.register("items", items)
+        db.run("SELECT id, val FROM items")
+        app = ReplayApp(db)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("e")
+            await pilot.pause()
+            assert isinstance(app.screen, EditSqlScreen)
+            editor = app.screen.query_one("#fork-sql-input", TextArea)
+            toggle = app.screen.query_one("#toggle-highlight", Button)
+            assert editor.language is None
+            assert str(toggle.label) == "Syntax: N/A"
+            assert toggle.disabled
+            assert app.focused is editor
+            await pilot.press("ctrl+l")
+            await pilot.pause()
+            assert editor.language is None

@@ -12,7 +12,10 @@ from textual.widgets import Button, Static, TextArea
 class EditSqlScreen(ModalScreen[str | None]):
     """Modal SQL scratchpad for forking and comparing a modified query."""
 
-    BINDINGS = [("escape", "dismiss", "Cancel")]
+    BINDINGS = [
+        ("escape", "dismiss", "Cancel"),
+        ("ctrl+l", "toggle_highlighting", "Syntax"),
+    ]
     DEFAULT_CSS = """
     EditSqlScreen {
         align: center middle;
@@ -29,15 +32,28 @@ class EditSqlScreen(ModalScreen[str | None]):
     EditSqlScreen TextArea {
         height: 1fr;
     }
+    EditSqlScreen #fork-actions {
+        height: auto;
+        align-horizontal: left;
+    }
+    EditSqlScreen #toggle-highlight {
+        margin-left: 0;
+        min-width: 14;
+    }
+    EditSqlScreen #fork-actions-spacer {
+        width: 1fr;
+    }
     """
 
-    def __init__(self, sql: str) -> None:
+    def __init__(self, sql: str, *, syntax_highlighting: bool = True) -> None:
         """Initialize the editor with the current baseline SQL."""
         super().__init__(classes="data-dialog")
         self._initial_sql = sql
+        self._highlighting = syntax_highlighting
+        self._sql_available = False
 
     def compose(self) -> ComposeResult:
-        """Compose the SQL editor and Run/Cancel buttons."""
+        """Compose the SQL editor and action buttons."""
         with Vertical():
             yield Static("Edit & Fork SQL", markup=False, classes="dialog-title")
             yield Static(
@@ -50,17 +66,44 @@ class EditSqlScreen(ModalScreen[str | None]):
                 id="fork-sql-input",
                 show_line_numbers=True,
             )
-            with Horizontal():
+            with Horizontal(id="fork-actions"):
+                yield Button("Syntax: On", id="toggle-highlight")
+                yield Static("", id="fork-actions-spacer")
                 yield Button("Cancel", id="cancel")
                 yield Button("Run & Compare", id="compare", variant="primary")
 
+    def _apply_highlighting(self, editor: TextArea) -> None:
+        """Apply the current syntax highlighting state to the editor and button."""
+        button = self.query_one("#toggle-highlight", Button)
+        if not self._sql_available:
+            editor.language = None
+            button.label = "Syntax: N/A"
+            button.disabled = True
+            return
+        editor.language = "sql" if self._highlighting else None
+        button.label = "Syntax: On" if self._highlighting else "Syntax: Off"
+
     def on_mount(self) -> None:
-        """Focus the SQL editor on open."""
-        self.query_one("#fork-sql-input", TextArea).focus()
+        """Apply syntax highlighting and focus the SQL editor on open."""
+        editor = self.query_one("#fork-sql-input", TextArea)
+        self._sql_available = "sql" in editor.available_languages
+        self._apply_highlighting(editor)
+        editor.focus()
+
+    def action_toggle_highlighting(self) -> None:
+        """Toggle SQL syntax highlighting and keep focus in the editor."""
+        if not self._sql_available:
+            return
+        self._highlighting = not self._highlighting
+        editor = self.query_one("#fork-sql-input", TextArea)
+        self._apply_highlighting(editor)
+        editor.focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Submit edited SQL or cancel."""
-        if event.button.id == "compare":
+        """Handle highlighting toggle, submit, or cancel."""
+        if event.button.id == "toggle-highlight":
+            self.action_toggle_highlighting()
+        elif event.button.id == "compare":
             sql = self.query_one("#fork-sql-input", TextArea).text
             self.dismiss(sql if sql.strip() else None)
         else:
