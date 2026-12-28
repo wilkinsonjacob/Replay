@@ -562,12 +562,24 @@ class ReplayApp(App[None]):
 
     @staticmethod
     def _stage_title(
-        stage_id: int, label: str, current: StageResult, previous: StageResult | None
+        stage_id: int,
+        label: str,
+        current: StageResult,
+        previous: StageResult | None,
+        anomaly: tuple[str, str, str] | None = None,
     ) -> Text:
         """Build the formatted stage heading with row and column deltas."""
         title = Text()
         title.append(f"Stage {stage_id:02d}  ", style="bold cyan")
         title.append(label, style="bold")
+        if anomaly is not None:
+            glyph, severity, summary = anomaly
+            badge_style = {
+                "high": "bold red",
+                "medium": "bold yellow",
+                "low": "bold cyan",
+            }[severity]
+            title.append(f"  {glyph} {summary}", style=badge_style)
         title.append("\n")
         if previous and previous.row_count != current.row_count:
             title.append(f"{previous.row_count:,} → ", style="dim")
@@ -640,7 +652,11 @@ class ReplayApp(App[None]):
             )
             self.sub_title = current.stage.scope or self.SUB_TITLE or ""
             title = self._stage_title(
-                stage_id, navigator.stage_title(stage_id), current, previous
+                stage_id,
+                navigator.stage_title(stage_id),
+                current,
+                previous,
+                anomaly=navigator.anomaly_summary(stage_id),
             )
             self.query_one("#stage-title", Static).update(title)
             self._operation = current.stage.operation

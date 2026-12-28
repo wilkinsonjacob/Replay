@@ -447,3 +447,37 @@ async def test_preview_table_virtualizes_fixed_columns_and_caches() -> None:
                 want = DataTable._render_line(table, 1, x1, x2, Style())
                 assert got.text == want.text
                 assert table._render_line(1, x1, x2, Style()) is got
+
+
+@pytest.mark.asyncio
+async def test_stage_navigator_anomaly_badges_and_folded_groups(
+    tmp_path: Path,
+) -> None:
+    orders = tmp_path / "orders.csv"
+    dup = tmp_path / "dup.csv"
+    orders.write_text("id,k\n1,a\n2,b\n", encoding="utf-8")
+    dup.write_text("k,v\na,1\na,2\na,3\n", encoding="utf-8")
+    with Debugger() as db:
+        db.register("orders", orders)
+        db.register("dup", dup)
+        result = db.run(
+            "WITH joined AS ("
+            "  SELECT o.id, d.v FROM orders o LEFT JOIN dup d ON o.k = d.k"
+            ") SELECT * FROM joined WHERE id > 999"
+        )
+        app = WidgetApp()
+        async with app.run_test(size=(60, 20)) as pilot:
+            nav = app.query_one(StageNavigator)
+            nav.load(result.stages, result.plan)
+            await pilot.pause()
+            # Stage 2 multiplies 2 -> 4 (join fanout)
+            fanout = nav.anomaly_summary(2)
+            assert fanout is not None and fanout[0] == "×"
+            # Final filter drops all rows to 0
+            empty = nav.anomaly_summary(result.stages[-1].stage.id)
+            assert empty is not None and empty[0] == "!" and empty[1] == "high"
+            # Collapse all groups and verify the badge surfaces on the folded header
+            nav.action_fold_all(True)
+            await pilot.pause()
+            headers = [str(opt.prompt) for opt in nav.options]
+            assert any("CTE: joined" in h and "×" in h for h in headers)

@@ -6,6 +6,7 @@ from textual.binding import Binding
 from textual.widgets import OptionList
 from textual.widgets.option_list import Option
 
+from replay.agent import stage_anomaly_summary
 from replay.models import Operation, Stage, StageResult
 
 
@@ -117,6 +118,8 @@ class StageNavigator(OptionList):
         Binding("x", "fold_all(False)", show=False),
     ]
 
+    _anomalies: dict[int, tuple[str, str, str]] = {}
+
     def load(
         self, stages: tuple[StageResult, ...], plan: tuple[Stage, ...] = ()
     ) -> None:
@@ -129,6 +132,7 @@ class StageNavigator(OptionList):
         self._membership: dict[str, str] = {}
         self._closed_groups: set[str] = set()
         self._loaded = {r.stage.id: r for r in stages}
+        self._anomalies = stage_anomaly_summary(stages)
         for stage in plan:
             group = stage.scope or (
                 f"CTE: {stage.cte_name}" if stage.cte_name else "Main Query"
@@ -143,7 +147,12 @@ class StageNavigator(OptionList):
         """Update loaded stage results and rebuild if the set changed."""
         if self._loaded.keys() != {item.stage.id for item in stages}:
             self._loaded = {item.stage.id: item for item in stages}
+            self._anomalies = stage_anomaly_summary(stages)
             self._rebuild()
+
+    def anomaly_summary(self, stage_id: int) -> tuple[str, str, str] | None:
+        """Return the (badge, severity, summary) annotation for a stage, if any."""
+        return self._anomalies.get(stage_id)
 
     def stage_title(self, stage_id: int) -> str:
         """Return the display title for a stage ID."""
@@ -175,9 +184,21 @@ class StageNavigator(OptionList):
                 growth = result.row_count > previous.row_count
                 status += "↑" if growth else "↓"
                 style = "green" if growth else "yellow"
+        anomaly = self.anomaly_summary(stage.id)
+        badge_width = 2 if anomaly else 0
         label.truncate(
-            max(6, self.size.width - 4 - len(status)), overflow="ellipsis", pad=True
+            max(6, self.size.width - 4 - len(status) - badge_width),
+            overflow="ellipsis",
+            pad=True,
         )
+        if anomaly:
+            glyph, severity, _ = anomaly
+            badge_style = {
+                "high": "bold red",
+                "medium": "bold yellow",
+                "low": "bold cyan",
+            }[severity]
+            label.append(f" {glyph}", style=badge_style)
         label.append(" " + status, style=style)
         return label
 
@@ -199,6 +220,7 @@ class StageNavigator(OptionList):
     def _rebuild(self) -> None:
         """Rebuild all group headers and stage options."""
         self.clear_options()
+        severity_rank = {"high": 0, "medium": 1, "low": 2}
         for group, results in self._groups.items():
             if len(self._groups) > 1:
                 closed = group in self._closed_groups
@@ -210,12 +232,24 @@ class StageNavigator(OptionList):
                     if len(parts) == 1
                     else "  " * min(len(parts) - 1, 2) + parts[-1]
                 )
-                self.add_option(
-                    Option(
-                        Text(f"{marker}{caption} ({len(results)})", style="bold cyan"),
-                        id=group,
-                    )
-                )
+                header = Text(f"{marker}{caption} ({len(results)})", style="bold cyan")
+                if closed:
+                    group_anomalies = [
+                        item
+                        for stage in results
+                        if (item := self.anomaly_summary(stage.id)) is not None
+                    ]
+                    if group_anomalies:
+                        worst = min(
+                            group_anomalies, key=lambda item: severity_rank[item[1]]
+                        )
+                        badge_style = {
+                            "high": "bold red",
+                            "medium": "bold yellow",
+                            "low": "bold cyan",
+                        }[worst[1]]
+                        header.append(f" {worst[0]}", style=badge_style)
+                self.add_option(Option(header, id=group))
                 if closed:
                     continue
             for stage in results:
