@@ -26,7 +26,7 @@ class Filter:
         parameters.append(self.value)
         if self.op in ("contains", "starts with"):
             fn = "contains" if self.op == "contains" else "starts_with"
-            return f"{fn}(lower({key}::VARCHAR), lower(?))"
+            return f"{fn}(lower({key}::VARCHAR), lower(CAST(? AS VARCHAR)))"
         bound = f"cast_to_type(?, {key})"
         if self.op == "between":
             parameters.append(self.upper)
@@ -64,9 +64,10 @@ class Exploration:
         return bool(self.search or self.filters or (self.follow and not self.paused))
 
     def columns(self, stage: StageResult) -> tuple[str, ...]:
-        """Return visible columns with pinned columns ordered first."""
-        columns = self.pinned + tuple(
-            c for c in stage.columns if c not in self.pinned and c not in self.hidden
+        """Return visible columns with deduplicated pinned columns ordered first."""
+        pinned = tuple(dict.fromkeys(self.pinned))
+        columns = pinned + tuple(
+            c for c in stage.columns if c not in pinned and c not in self.hidden
         )
         if not columns or not set(columns).issubset(stage.columns):
             raise ValueError("Choose at least one available column")
