@@ -2248,9 +2248,10 @@ async def test_edit_and_fork_compare_keep_and_adopt(tmp_path: Path) -> None:
 async def test_edit_sql_syntax_highlighting_toggle(tmp_path: Path) -> None:
     items = tmp_path / "items.csv"
     items.write_text("id,val\n1,10\n", encoding="utf-8")
+    sql = "-- header\nSELECT COALESCE(val, 0), 'hi', TRUE, NULL, \"id\" FROM items"
     with Debugger() as db:
         db.register("items", items)
-        db.run("SELECT id, val FROM items")
+        db.run(sql)
         app = ReplayApp(db)
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.press("e")
@@ -2261,43 +2262,51 @@ async def test_edit_sql_syntax_highlighting_toggle(tmp_path: Path) -> None:
             assert editor.language == "sql"
             assert str(toggle.label) == "Syntax: On"
             assert not toggle.disabled
+            assert editor._highlights[0]
+            assert any(
+                name == "comment" for _, _, name in editor._highlights[0]
+            )
+            select_colors = {
+                s.style.color.name
+                for s in editor.render_line(1)
+                if s.style and s.style.color and s.text.strip() in {"SELECT", "'hi'", "0", "TRUE"}
+            }
+            assert len(select_colors) >= 3
 
+            editor.move_cursor((1, 7))
             await pilot.click("#toggle-highlight")
             await pilot.pause()
             assert editor.language is None
             assert str(toggle.label) == "Syntax: Off"
+            assert not editor._highlights
+            assert editor.cursor_location == (1, 7)
             assert app.focused is editor
 
             await pilot.press("ctrl+l")
             await pilot.pause()
             assert editor.language == "sql"
             assert str(toggle.label) == "Syntax: On"
+            assert editor._highlights[1]
+            assert editor.cursor_location == (1, 7)
             assert app.focused is editor
 
 
 @pytest.mark.asyncio
-async def test_edit_sql_syntax_highlighting_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        TextArea, "available_languages", property(lambda _self: set[str]())
-    )
+async def test_edit_sql_syntax_highlighting_multiline_and_utf8(tmp_path: Path) -> None:
     items = tmp_path / "items.csv"
     items.write_text("id,val\n1,10\n", encoding="utf-8")
     with Debugger() as db:
         db.register("items", items)
-        db.run("SELECT id, val FROM items")
+        db.run("SELECT id FROM items")
         app = ReplayApp(db)
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.press("e")
             await pilot.pause()
-            assert isinstance(app.screen, EditSqlScreen)
             editor = app.screen.query_one("#fork-sql-input", TextArea)
-            toggle = app.screen.query_one("#toggle-highlight", Button)
-            assert editor.language is None
-            assert str(toggle.label) == "Syntax: N/A"
-            assert toggle.disabled
-            assert app.focused is editor
-            await pilot.press("ctrl+l")
+            editor.load_text("/* café\nline 2 */\nSELECT 'héllo', 42")
             await pilot.pause()
-            assert editor.language is None
+            assert editor._highlights[0] == [(0, 8, "comment")]
+            assert editor._highlights[1] == [(0, 9, "comment")]
+            # 'héllo' is 8 UTF-8 bytes (é is 2 bytes).
+            assert (7, 15, "string") in editor._highlights[2]
+            assert (17, 19, "number") in editor._highlights[2]
