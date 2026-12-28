@@ -100,7 +100,7 @@ Replay also ships headless, token-bounded JSON commands (`inspect`, `stage`, `an
 uv run replay inspect examples/query.sql --data examples/data --json
 ```
 
-See [LLM and agent usage](docs/llm-usage.md) for the recommended workflow, culprit-row drill-downs, read-only stage querying, and structured error contracts.
+See [LLM and agent usage](docs/llm-usage.md) for the recommended workflow, culprit-row drill-downs, read-only stage querying, structured error contracts, and the optional warm-session MCP server (`uv sync --extra mcp` → `uv run replay mcp`).
 
 ## Development
 

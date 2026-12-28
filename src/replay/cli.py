@@ -1165,6 +1165,56 @@ def diff_cmd(
         )
 
 
+@app.command("mcp")
+def mcp_cmd(
+    transport: Annotated[
+        str,
+        typer.Option(
+            "--transport",
+            metavar="stdio|streamable-http",
+            help="MCP transport protocol.",
+        ),
+    ] = "stdio",
+    host: Annotated[
+        str,
+        typer.Option(
+            "--host",
+            help="Bind host for streamable-http transport.",
+        ),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port",
+            min=1,
+            max=65535,
+            help="Bind port for streamable-http transport.",
+        ),
+    ] = 8000,
+    max_sessions: Annotated[
+        int,
+        typer.Option(
+            "--max-sessions",
+            min=1,
+            help="Maximum concurrent warm DuckDB sessions.",
+        ),
+    ] = 8,
+) -> None:
+    """Run the optional Replay MCP server for warm-session LLM debugging."""
+    try:
+        from replay.mcp_server import run_mcp_server
+
+        run_mcp_server(
+            transport=transport,
+            host=host,
+            port=port,
+            max_sessions=max_sessions,
+        )
+    except (ImportError, ValueError, OSError, ReplayError) as exc:
+        stderr.print("Error:", str(exc), style="bold red", markup=False)
+        raise typer.Exit(code=1) from exc
+
+
 def main() -> None:
     """Entry point for the replay CLI."""
     app()
