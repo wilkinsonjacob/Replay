@@ -696,7 +696,8 @@ class ReplayApp(App[None]):
             return
         data = self.query_one(DataView)
         view = data.view
-        if view != Exploration():
+        deep = (page - 1) * self._page_size >= 10_000
+        if view != Exploration() or deep:
 
             def read() -> Callable[[], None]:
                 """Fetch the requested data page on the worker thread."""

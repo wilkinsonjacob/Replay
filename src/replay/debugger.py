@@ -1,4 +1,3 @@
-import csv
 import math
 import re
 from collections.abc import Iterable
@@ -98,6 +97,7 @@ class Debugger:
         self._datasets: dict[str, Path] = {}
         self._result: ExecutionResult | None = None
         self._metrics: dict[tuple[int, str], Report] = {}
+        self._page_totals: dict[tuple[int, Exploration], int] = {}
 
     @property
     def closed(self) -> bool:
@@ -218,6 +218,11 @@ class Debugger:
                 self._indexed_stage = None
             self._metrics = {
                 key: report for key, report in self._metrics.items() if key[0] != victim
+            }
+            self._page_totals = {
+                key: count
+                for key, count in self._page_totals.items()
+                if key[0] != victim
             }
         self._recent[stage_id] = None
         stages = [item for item in self._result.stages if item.stage.id != victim]
@@ -370,10 +375,17 @@ class Debugger:
         """Build a page of rows from a stage using the given exploration view."""
         total = result.row_count
         if view.filtered:
-            source, parameters = view.source(result)
-            total = self._engine.execute(
-                f"SELECT count(*) {source}", parameters
-            ).fetchall()[0][0]
+            cache_key = (result.stage.id, view)
+            cached_total = self._page_totals.get(cache_key)
+            if cached_total is None:
+                source, parameters = view.source(result)
+                cached_total = int(
+                    self._engine.execute(
+                        f"SELECT count(*) {source}", parameters
+                    ).fetchall()[0][0]
+                )
+                self._page_totals[cache_key] = cached_total
+            total = cached_total
         total_pages = (total + page_size - 1) // page_size
         if page > max(1, total_pages):
             raise ValueError(f"Page {page} is out of range")
@@ -493,20 +505,19 @@ class Debugger:
         """Export an exploration view of a stage to a new CSV file."""
         stage = self.get_stage(stage_id)
         sql, params = view.query(stage)
-        with path.open("x", encoding="utf-8", newline="") as stream:
-            try:
-                writer = csv.writer(stream)
-                writer.writerow(view.columns(stage))
-                cursor = self._engine.execute(sql, params)
-                while rows := cursor.fetchmany(4096):
-                    writer.writerows(rows)
-            except BaseException as exc:
-                path.unlink(missing_ok=True)
-                if isinstance(exc, duckdb.Error):
-                    raise InspectionError(
-                        f"Failed to export stage {stage_id}: {exc}"
-                    ) from exc
-                raise
+        with path.open("x", encoding="utf-8"):
+            pass
+        try:
+            self._engine._connection.sql(sql, params=params).write_csv(
+                str(path), header=True
+            )
+        except BaseException as exc:
+            path.unlink(missing_ok=True)
+            if isinstance(exc, duckdb.Error):
+                raise InspectionError(
+                    f"Failed to export stage {stage_id}: {exc}"
+                ) from exc
+            raise
 
     def run(
         self,
@@ -553,6 +564,7 @@ class Debugger:
         self._indexed_stage = None
         self._recent.clear()
         self._metrics.clear()
+        self._page_totals.clear()
 
         return result
 

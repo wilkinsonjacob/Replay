@@ -38,6 +38,8 @@ def extract_concurrently(
     lock = Lock()
     callback_lock = Lock()
     counts: dict[int, tuple[int, int]] = {}
+    total_rows = 0
+    total_bytes = 0
     first_error: BaseException | None = None
     results: dict[int, ExtractionResult] = {}
 
@@ -51,11 +53,12 @@ def extract_concurrently(
 
     def account(index: int, rows: int, size: int) -> None:
         """Update shared row and byte totals and enforce run-wide limits."""
-        nonlocal first_error
+        nonlocal first_error, total_rows, total_bytes
         with lock:
+            prev_rows, prev_bytes = counts.get(index, (0, 0))
             counts[index] = (rows, size)
-            total_rows = sum(value[0] for value in counts.values())
-            total_bytes = sum(value[1] for value in counts.values())
+            total_rows += rows - prev_rows
+            total_bytes += size - prev_bytes
             if first_error is None and total_rows > limits.max_total_rows:
                 first_error = ExtractionLimitError(
                     "max_total_rows", limits.max_total_rows, total_rows
