@@ -12,12 +12,14 @@ if TYPE_CHECKING:
     from mcp.server import MCPServer
 
 from replay.agent import (
+    build_report,
     diff_executions,
     error_payload,
     inspect_anomalies,
     inspect_execution,
     inspect_stage,
     query_stage,
+    trace_column,
 )
 from replay.debugger import Debugger
 from replay.exceptions import ReplayError
@@ -241,6 +243,54 @@ class SessionStore:
                         sql,
                         limit=limit,
                         max_cell_chars=max_cell_chars,
+                    ),
+                }
+            except (ReplayError, OSError, ValueError) as exc:
+                return error_payload(exc, debugger=entry.debugger)
+
+    def trace_column(
+        self,
+        session_id: str,
+        column: str,
+        *,
+        include_nulls: bool = True,
+    ) -> dict[str, Any]:
+        """Trace a column's schema and NULL-rate lineage across stages."""
+        entry = self._get(session_id)
+        with entry.lock:
+            try:
+                return {
+                    "session_id": session_id,
+                    **trace_column(
+                        entry.debugger,
+                        column,
+                        include_nulls=include_nulls,
+                    ),
+                }
+            except (ReplayError, OSError, ValueError) as exc:
+                return error_payload(exc, debugger=entry.debugger)
+
+    def build_report(
+        self,
+        session_id: str,
+        *,
+        anomaly_limit: int = 10,
+        row_limit: int = 5,
+        max_cell_chars: int = 120,
+        include_sql: bool = True,
+    ) -> dict[str, Any]:
+        """Build a concise JSON + Markdown diagnostic report for a session."""
+        entry = self._get(session_id)
+        with entry.lock:
+            try:
+                return {
+                    "session_id": session_id,
+                    **build_report(
+                        entry.debugger,
+                        anomaly_limit=anomaly_limit,
+                        row_limit=row_limit,
+                        max_cell_chars=max_cell_chars,
+                        include_sql=include_sql,
                     ),
                 }
             except (ReplayError, OSError, ValueError) as exc:
@@ -569,6 +619,56 @@ def create_server(*, max_sessions: int = 8) -> "MCPServer[SessionStore]":
                 dialect=dialect,
                 sample_limit=sample_limit,
                 max_cell_chars=max_cell_chars,
+            )
+        except (ReplayError, OSError, ValueError) as exc:
+            return _session_error(exc)
+
+    @server.tool(
+        name="trace_column",
+        description=(
+            "Trace where a column is introduced, retyped, dropped, or spikes in NULLs "
+            "across all stages in an open session."
+        ),
+        annotations=read_only,
+    )
+    def trace_column_tool(
+        ctx: Context[SessionStore],
+        session_id: str,
+        column: str,
+        include_nulls: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            return ctx.request_context.lifespan_context.trace_column(
+                session_id,
+                column,
+                include_nulls=include_nulls,
+            )
+        except (ReplayError, OSError, ValueError) as exc:
+            return _session_error(exc)
+
+    @server.tool(
+        name="export_report",
+        description=(
+            "Generate a concise diagnostic report (structured JSON + Markdown) with "
+            "stage metrics, ranked anomalies, culprit row samples, and optional SQL."
+        ),
+        annotations=read_only,
+    )
+    def export_report_tool(
+        ctx: Context[SessionStore],
+        session_id: str,
+        anomaly_limit: int = 10,
+        row_limit: int = 5,
+        max_cell_chars: int = 120,
+        include_sql: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            return ctx.request_context.lifespan_context.build_report(
+                session_id,
+                anomaly_limit=anomaly_limit,
+                row_limit=row_limit,
+                max_cell_chars=max_cell_chars,
+                include_sql=include_sql,
             )
         except (ReplayError, OSError, ValueError) as exc:
             return _session_error(exc)

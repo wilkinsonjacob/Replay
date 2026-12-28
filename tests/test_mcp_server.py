@@ -100,6 +100,8 @@ def test_create_server_registers_all_tools() -> None:
         "inspect_anomalies",
         "query_stage",
         "diff_sql",
+        "trace_column",
+        "export_report",
         "close_session",
     }
 
