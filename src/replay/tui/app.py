@@ -167,6 +167,7 @@ class ReplayApp(App[None]):
         self._tab_loaders: dict[str, Callable[[], None]] = {}
         self._positions: dict[int, StagePosition] = {}
         self._follow: tuple[Filter, str] | None = None
+        self._fork_history: list[str] = []
 
     @property
     def page_size(self) -> int:
@@ -932,6 +933,16 @@ class ReplayApp(App[None]):
         prompt = "Stage number" if number else "Find stage, operation, table or CTE"
         self.push_screen(FindScreen(prompt, choices, number=number), jump)
 
+    def on_edit_sql_screen_highlighting_changed(
+        self, event: EditSqlScreen.HighlightingChanged
+    ) -> None:
+        """Persist the user's SQL syntax highlighting preference."""
+        self._preferences = replace(
+            self._preferences, syntax_highlighting=event.enabled
+        )
+        with suppress(OSError):
+            self._preferences.save()
+
     def action_edit_sql(self) -> None:
         """Open the SQL Edit & Fork scratchpad and compare changes against baseline."""
         debugger = self._debugger
@@ -943,6 +954,10 @@ class ReplayApp(App[None]):
         def on_submitted(edited_sql: str | None) -> None:
             if edited_sql is None or edited_sql.strip() == baseline_sql.strip():
                 return
+            if not self._fork_history or self._fork_history[-1] != edited_sql:
+                self._fork_history.append(edited_sql)
+                if len(self._fork_history) > 20:
+                    del self._fork_history[:-20]
 
             def run_diff() -> Callable[[], None]:
                 try:
@@ -964,13 +979,27 @@ class ReplayApp(App[None]):
                     self._start_job("Restoring baseline", restore_baseline)
 
                 def show_diff() -> None:
-                    self.push_screen(ForkDiffScreen(diff), on_choice)
+                    self.push_screen(
+                        ForkDiffScreen(
+                            diff,
+                            baseline_sql=baseline_sql,
+                            fork_sql=edited_sql,
+                        ),
+                        on_choice,
+                    )
 
                 return show_diff
 
             self._start_job("Comparing fork", run_diff)
 
-        self.push_screen(EditSqlScreen(baseline_sql), on_submitted)
+        self.push_screen(
+            EditSqlScreen(
+                baseline_sql,
+                syntax_highlighting=self._preferences.syntax_highlighting,
+                history=tuple(self._fork_history),
+            ),
+            on_submitted,
+        )
 
     def action_step(self, delta: int) -> None:
         """Move the stage selection by a relative step."""

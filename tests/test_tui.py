@@ -36,8 +36,9 @@ from replay.models import Operation, Stage, StageResult
 from replay.tui import ReplayApp
 from replay.tui.extraction import ExtractionApp, Preparation
 from replay.tui.screens import HelpScreen
-from replay.tui.screens.edit import EditSqlScreen, ForkDiffScreen
-from replay.tui.screens.explore import AnomalyRowsScreen
+from replay.tui.screens.edit import EditSqlScreen, ForkDiffScreen, SqlTextArea
+from replay.tui.screens.explore import AnomalyRowsScreen, DataPrompt
+from replay.tui.screens.settings import Settings
 from replay.tui.widgets import (
     DataView,
     MetricsView,
@@ -2244,9 +2245,9 @@ async def test_edit_sql_syntax_highlighting_toggle(tmp_path: Path) -> None:
             await pilot.press("e")
             await pilot.pause()
             assert isinstance(app.screen, EditSqlScreen)
-            editor = app.screen.query_one("#fork-sql-input", TextArea)
+            editor = app.screen.query_one("#fork-sql-input", SqlTextArea)
             toggle = app.screen.query_one("#toggle-highlight", Button)
-            assert editor.language == "sql"
+            assert editor.syntax_highlighting is True
             assert str(toggle.label) == "Syntax: On"
             assert not toggle.disabled
             assert editor._highlights[0]
@@ -2261,20 +2262,28 @@ async def test_edit_sql_syntax_highlighting_toggle(tmp_path: Path) -> None:
             assert len(select_colors) >= 3
 
             editor.move_cursor((1, 7))
+            editor.insert("/*x*/")
+            edited_sql = editor.text
             await pilot.click("#toggle-highlight")
             await pilot.pause()
-            assert editor.language is None
+            assert editor.syntax_highlighting is False
             assert str(toggle.label) == "Syntax: Off"
             assert not editor._highlights
-            assert editor.cursor_location == (1, 7)
+            assert editor.cursor_location == (1, 12)
             assert app.focused is editor
+            assert Settings.load().syntax_highlighting is False
+
+            # Undo history must survive toggling syntax highlighting.
+            editor.undo()
+            await pilot.pause()
+            assert editor.text != edited_sql
 
             await pilot.press("ctrl+l")
             await pilot.pause()
-            assert editor.language == "sql"
+            assert editor.syntax_highlighting is True
             assert str(toggle.label) == "Syntax: On"
             assert editor._highlights[1]
-            assert editor.cursor_location == (1, 7)
+            assert Settings.load().syntax_highlighting is True
             assert app.focused is editor
 
 
@@ -2297,3 +2306,64 @@ async def test_edit_sql_syntax_highlighting_multiline_and_utf8(tmp_path: Path) -
             # 'héllo' is 8 UTF-8 bytes (é is 2 bytes).
             assert (7, 15, "string") in editor._highlights[2]
             assert (17, 19, "number") in editor._highlights[2]
+
+
+@pytest.mark.asyncio
+async def test_edit_sql_format_history_save_and_diff(tmp_path: Path) -> None:
+    items = tmp_path / "items.csv"
+    items.write_text("id,val\n1,10\n2,20\n3,30\n", encoding="utf-8")
+    baseline = "SELECT id, val FROM items WHERE val >= 10"
+    messy_fork = "select id,val from items where val>=20"
+    saved_path = tmp_path / "saved" / "my_fork.sql"
+    with Debugger() as db:
+        db.register("items", items)
+        db.run(baseline)
+        app = ReplayApp(db)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("e")
+            await pilot.pause()
+            assert isinstance(app.screen, EditSqlScreen)
+            editor = app.screen.query_one("#fork-sql-input", SqlTextArea)
+            editor.load_text(messy_fork)
+            await pilot.click("#format-sql")
+            await pilot.pause()
+            formatted = editor.text
+            assert "\n" in formatted
+            assert "SELECT" in formatted
+
+            # Save the formatted SQL via DataPrompt.
+            await pilot.click("#save-sql")
+            await pilot.pause()
+            assert isinstance(app.screen, DataPrompt)
+            app.screen.query_one(Input).value = str(saved_path)
+            await pilot.click("#apply")
+            await pilot.pause()
+            assert saved_path.read_text(encoding="utf-8") == formatted
+
+            # Compare fork and confirm SQL DIFF appears in ForkDiffScreen.
+            await pilot.click("#compare")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+            assert isinstance(app.screen, ForkDiffScreen)
+            diff_text = str(app.screen.query_one("#fork-diff-content", Static).content)
+            assert "SQL DIFF" in diff_text
+            assert "val >= 20" in diff_text
+            await pilot.click("#keep")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+
+            # Reopen Edit & Fork and cycle back through history.
+            await pilot.press("e")
+            await pilot.pause()
+            assert isinstance(app.screen, EditSqlScreen)
+            assert not app.screen.query_one("#prev-fork", Button).disabled
+            await pilot.click("#prev-fork")
+            await pilot.pause()
+            assert (
+                app.screen.query_one("#fork-sql-input", SqlTextArea).text == formatted
+            )
+            await pilot.click("#next-fork")
+            await pilot.pause()
+            assert app.screen.query_one("#fork-sql-input", SqlTextArea).text == baseline

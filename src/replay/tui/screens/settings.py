@@ -6,7 +6,7 @@ import typer
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Select, Static
+from textual.widgets import Button, Checkbox, Input, Select, Static
 
 TABS = {
     "data-tab": "Data",
@@ -27,6 +27,7 @@ class Settings:
     sidebar_width: int | None = None
     theme: str = "textual-dark"
     startup: str = "data-tab"
+    syntax_highlighting: bool = True
 
     def __post_init__(self) -> None:
         """Validate display settings values."""
@@ -37,6 +38,14 @@ class Settings:
             raise ValueError("Use 25–44 columns or leave width blank.")
         if self.startup not in TABS or not isinstance(self.theme, str):
             raise ValueError("Invalid display settings.")
+        if not isinstance(self.syntax_highlighting, bool):
+            raise ValueError("Invalid display settings.")
+
+    def save(self) -> None:
+        """Persist settings to disk in Replay's configuration directory."""
+        path = settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
     @classmethod
     def load(cls) -> "Settings":
@@ -89,6 +98,11 @@ class SettingsScreen(ModalScreen[None]):
                 allow_blank=False,
                 id="startup",
             )
+            yield Checkbox(
+                "SQL syntax highlighting",
+                value=saved.syntax_highlighting,
+                id="syntax",
+            )
             yield Static(id="error", markup=False)
             with Horizontal():
                 yield Button("Cancel", id="cancel")
@@ -106,10 +120,9 @@ class SettingsScreen(ModalScreen[None]):
                 int(width) if width else None,
                 str(self.query_one("#theme", Select).value),
                 str(self.query_one("#startup", Select).value),
+                self.query_one("#syntax", Checkbox).value,
             )
-            path = settings_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
+            settings.save()
         except (ValueError, OSError) as exc:
             self.query_one("#error", Static).update(str(exc))
             return
