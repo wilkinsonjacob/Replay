@@ -168,6 +168,81 @@ def _parse_metric_int(value: str | None) -> int | None:
         return None
 
 
+_LARGE_FILTER_DROP_RATIO = 0.1
+_SLOWEST_STAGE_SHARE = 0.5
+
+
+def stage_anomaly_summary(
+    stages: tuple[StageResult, ...],
+) -> dict[int, tuple[str, str, str]]:
+    """Compute zero-query (badge, severity, summary) annotations for loaded stages."""
+    loaded_by_id = {item.stage.id: item for item in stages}
+    total_ms = sum(item.execution_time_ms for item in stages)
+    slowest_id = (
+        max(stages, key=lambda item: item.execution_time_ms).stage.id
+        if len(stages) >= 3 and total_ms >= 1.0
+        else None
+    )
+    badges: dict[int, tuple[str, str, str]] = {}
+    for item in stages:
+        stage = item.stage
+        prev = (
+            loaded_by_id.get(stage.id - 1)
+            if stage.id > 1 and not stage.starts_branch
+            else None
+        )
+        if prev is not None:
+            if prev.row_count > 0 and item.row_count == 0:
+                badges[stage.id] = (
+                    "!",
+                    "high",
+                    f"Dropped all rows ({prev.row_count:,} -> 0)",
+                )
+                continue
+            if (
+                stage.operation == Operation.JOIN
+                and prev.row_count > 0
+                and item.row_count > prev.row_count
+            ):
+                ratio = item.row_count / prev.row_count
+                severity = (
+                    "high"
+                    if ratio >= 1.5 or item.row_count - prev.row_count >= 10
+                    else "medium"
+                )
+                badges[stage.id] = (
+                    "×",
+                    severity,
+                    f"Join fanout ({ratio:.2f}x)",
+                )
+                continue
+            if (
+                stage.operation
+                in (Operation.FILTER, Operation.HAVING, Operation.QUALIFY)
+                and prev.row_count > 0
+                and item.row_count / prev.row_count <= _LARGE_FILTER_DROP_RATIO
+            ):
+                pct = (prev.row_count - item.row_count) / prev.row_count * 100
+                badges[stage.id] = (
+                    "!",
+                    "medium",
+                    f"Removed {pct:.1f}% of rows",
+                )
+                continue
+        if (
+            stage.id == slowest_id
+            and total_ms > 0
+            and item.execution_time_ms / total_ms >= _SLOWEST_STAGE_SHARE
+        ):
+            share = item.execution_time_ms / total_ms * 100
+            badges[stage.id] = (
+                "*",
+                "low",
+                f"Slowest stage ({share:.0f}% of time)",
+            )
+    return badges
+
+
 def _detect_anomalies(
     debugger: Debugger,
     *,
@@ -725,76 +800,61 @@ def _capture_run(
     )
 
 
-def diff_executions(
+def diff_with_debugger(
+    debugger: Debugger,
     left_sql: str,
     right_sql: str,
     *,
-    data: Path | None = None,
-    snapshot: Path | None = None,
     dialect: str = "duckdb",
     sample_limit: int = 5,
     max_cell_chars: int = 200,
 ) -> dict[str, Any]:
-    """Compare two SQL queries on the same local dataset directory or snapshot."""
+    """Compare two SQL queries using an already-populated Debugger session."""
     if sample_limit < 1:
         raise ValueError("sample_limit must be positive")
-    if (data is None) == (snapshot is None):
-        raise ValueError("Provide exactly one of --data or --snapshot")
-    from replay.snapshots import load_snapshot
-
-    with Debugger() as debugger:
-        if snapshot is not None:
-            debugger.register_extractions(load_snapshot(snapshot))
-        else:
-            assert data is not None
-            datasets = debugger.register_directory(data)
-            if not datasets:
-                raise ValueError("No CSV or Parquet datasets found")
-        left = _capture_run(
-            debugger, left_sql, dialect=dialect, table_name="__replay_diff_left"
+    left = _capture_run(
+        debugger, left_sql, dialect=dialect, table_name="__replay_diff_left"
+    )
+    try:
+        right = _capture_run(
+            debugger, right_sql, dialect=dialect, table_name="__replay_diff_right"
         )
-        try:
-            right = _capture_run(
-                debugger, right_sql, dialect=dialect, table_name="__replay_diff_right"
+        equivalent = debugger._engine.equivalent(left.final_table, right.final_table)
+        schema_delta = _schema_diff(right.final_schema, left.final_schema)
+        only_left: dict[str, Any] | None = None
+        only_right: dict[str, Any] | None = None
+        if not equivalent and not any(schema_delta.values()):
+            l_tbl, r_tbl = _quote(left.final_table), _quote(right.final_table)
+            lc = debugger._engine.execute(
+                f"SELECT * FROM {l_tbl} EXCEPT ALL SELECT * FROM {r_tbl} LIMIT ?",
+                [sample_limit],
             )
-            equivalent = debugger._engine.equivalent(
-                left.final_table, right.final_table
+            l_cols = [d[0] for d in (lc.description or ())]
+            l_rows = lc.fetchall()
+            only_left = _rows_payload(
+                l_cols,
+                l_rows,
+                total_rows=None,
+                truncated=len(l_rows) == sample_limit,
+                max_cell_chars=max_cell_chars,
             )
-            schema_delta = _schema_diff(right.final_schema, left.final_schema)
-            only_left: dict[str, Any] | None = None
-            only_right: dict[str, Any] | None = None
-            if not equivalent and not any(schema_delta.values()):
-                l_tbl, r_tbl = _quote(left.final_table), _quote(right.final_table)
-                lc = debugger._engine.execute(
-                    f"SELECT * FROM {l_tbl} EXCEPT ALL SELECT * FROM {r_tbl} LIMIT ?",
-                    [sample_limit],
-                )
-                l_cols = [d[0] for d in (lc.description or ())]
-                l_rows = lc.fetchall()
-                only_left = _rows_payload(
-                    l_cols,
-                    l_rows,
-                    total_rows=None,
-                    truncated=len(l_rows) == sample_limit,
-                    max_cell_chars=max_cell_chars,
-                )
-                rc = debugger._engine.execute(
-                    f"SELECT * FROM {r_tbl} EXCEPT ALL SELECT * FROM {l_tbl} LIMIT ?",
-                    [sample_limit],
-                )
-                r_cols = [d[0] for d in (rc.description or ())]
-                r_rows = rc.fetchall()
-                only_right = _rows_payload(
-                    r_cols,
-                    r_rows,
-                    total_rows=None,
-                    truncated=len(r_rows) == sample_limit,
-                    max_cell_chars=max_cell_chars,
-                )
-        finally:
-            debugger._engine.drop(left.final_table, if_exists=True)
-            if "right" in locals():
-                debugger._engine.drop(right.final_table, if_exists=True)
+            rc = debugger._engine.execute(
+                f"SELECT * FROM {r_tbl} EXCEPT ALL SELECT * FROM {l_tbl} LIMIT ?",
+                [sample_limit],
+            )
+            r_cols = [d[0] for d in (rc.description or ())]
+            r_rows = rc.fetchall()
+            only_right = _rows_payload(
+                r_cols,
+                r_rows,
+                total_rows=None,
+                truncated=len(r_rows) == sample_limit,
+                max_cell_chars=max_cell_chars,
+            )
+    finally:
+        debugger._engine.drop(left.final_table, if_exists=True)
+        if "right" in locals():
+            debugger._engine.drop(right.final_table, if_exists=True)
 
     first_divergence: int | None = None
     for idx in range(max(len(left.stages), len(right.stages))):
@@ -832,6 +892,41 @@ def diff_executions(
         "sample_only_in_left": only_left,
         "sample_only_in_right": only_right,
     }
+
+
+def diff_executions(
+    left_sql: str,
+    right_sql: str,
+    *,
+    data: Path | None = None,
+    snapshot: Path | None = None,
+    dialect: str = "duckdb",
+    sample_limit: int = 5,
+    max_cell_chars: int = 200,
+) -> dict[str, Any]:
+    """Compare two SQL queries on the same local dataset directory or snapshot."""
+    if sample_limit < 1:
+        raise ValueError("sample_limit must be positive")
+    if (data is None) == (snapshot is None):
+        raise ValueError("Provide exactly one of --data or --snapshot")
+    from replay.snapshots import load_snapshot
+
+    with Debugger() as debugger:
+        if snapshot is not None:
+            debugger.register_extractions(load_snapshot(snapshot))
+        else:
+            assert data is not None
+            datasets = debugger.register_directory(data)
+            if not datasets:
+                raise ValueError("No CSV or Parquet datasets found")
+        return diff_with_debugger(
+            debugger,
+            left_sql,
+            right_sql,
+            dialect=dialect,
+            sample_limit=sample_limit,
+            max_cell_chars=max_cell_chars,
+        )
 
 
 _ERROR_CODES: list[tuple[type[BaseException], str, str]] = [

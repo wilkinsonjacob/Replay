@@ -45,14 +45,16 @@ def _arrow_type(pa: Any, column: Any, raw_type: Any) -> Any:  # noqa: ANN401
         precision, scale = column[4], column[5]
         if (
             not isinstance(precision, int)
+            or isinstance(precision, bool)
             or not isinstance(scale, int)
+            or isinstance(scale, bool)
             or not (1 <= precision <= 38 and 0 <= scale <= precision)
         ):
             raise ExtractionError(f"Invalid decimal metadata for column {name!r}")
         return pa.decimal128(precision, scale)
     if base in {"TIME", "TIMESTAMP"}:
         # Python's datetime types and Arrow microseconds cannot preserve >6 digits.
-        match = re.search(r"\((\d+)\)", kind)
+        match = re.search(r"\(\s*(\d+)\s*\)", kind)
         if match and int(match.group(1)) > 6:
             raise ExtractionError(f"Unsupported precision for column {name!r}: {kind}")
         return pa.time64("us") if base == "TIME" else pa.timestamp("us")

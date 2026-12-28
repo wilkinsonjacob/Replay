@@ -58,6 +58,11 @@ class Debugger:
             "INTEGER",
             "BIGINT",
             "HUGEINT",
+            "UTINYINT",
+            "USMALLINT",
+            "UINTEGER",
+            "UBIGINT",
+            "UHUGEINT",
             "FLOAT",
             "DOUBLE",
             "DECIMAL",
@@ -131,7 +136,7 @@ class Debugger:
 
         self._engine.register(name, path)
 
-        self._datasets[name.lower()] = path
+        self._datasets[self._normalize_dataset_name(name)] = path
 
     def register_extractions(self, results: Iterable[ExtractionResult]) -> None:
         """Register extracted datasets together, rolling back on any failure."""
@@ -160,18 +165,21 @@ class Debugger:
         if not directory.is_dir():
             raise NotADirectoryError(directory)
 
+        files = [
+            file
+            for file in sorted(directory.iterdir())
+            if file.is_file() and file.suffix.lower() in self._SUPPORTED_EXTENSIONS
+        ]
         registered: list[str] = []
-
-        for file in sorted(directory.iterdir()):
-            if (
-                not file.is_file()
-                or file.suffix.lower() not in self._SUPPORTED_EXTENSIONS
-            ):
-                continue
-
-            name = file.stem
-            self.register(name, file)
-            registered.append(name.lower())
+        previous = self._datasets.copy()
+        try:
+            with self._engine.transaction():
+                for file in files:
+                    self.register(file.stem, file)
+                    registered.append(file.stem.lower())
+        except BaseException:
+            self._datasets = previous
+            raise
 
         return tuple(registered)
 
@@ -581,7 +589,7 @@ class Debugger:
 
     def _validate_dataset_name(self, name: str) -> None:
         """Ensure a dataset name is not reserved or already registered."""
-        normalized = name.lower()
+        normalized = self._normalize_dataset_name(name)
 
         if self._is_reserved_name(normalized):
             raise ReservedDatasetNameError(f"Dataset name is reserved: {name!r}")
@@ -672,13 +680,18 @@ class Debugger:
             if self._is_reserved_name(name):
                 raise InternalTableReferenceError(name)
 
-            if name not in self._datasets:
+            if self._normalize_dataset_name(name) not in self._datasets:
                 raise UnregisteredDatasetError(name)
+
+    @staticmethod
+    def _normalize_dataset_name(name: str) -> str:
+        """Normalize DuckDB dataset names so main.<table> matches <table>."""
+        return name.lower().removeprefix("main.")
 
     @classmethod
     def _is_reserved_name(cls, name: str) -> bool:
         """Determine whether a name belongs to Replay internals."""
-        normalized = name.lower().removeprefix("main.")
+        normalized = cls._normalize_dataset_name(name)
 
         return (
             normalized in cls._RESERVED_NAMES

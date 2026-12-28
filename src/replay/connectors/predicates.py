@@ -69,6 +69,10 @@ def validate_predicate(
     dialect: str = "teradata",
 ) -> str:
     """Validate and normalize an extraction predicate."""
+    if "\x00" in predicate:
+        raise ConnectorConfigurationError(
+            "Extraction predicate cannot contain NUL bytes"
+        )
     try:
         expressions = sqlglot.parse(
             predicate,
@@ -85,6 +89,12 @@ def validate_predicate(
         if type(node) not in _ALLOWED_EXPRESSIONS:
             raise ConnectorConfigurationError(
                 f"Unsupported predicate expression: {type(node).__name__}"
+            )
+        if isinstance(node, exp.In) and not node.expressions:
+            raise ConnectorConfigurationError("IN predicate cannot be empty")
+        if isinstance(node, exp.Column) and (node.table or node.db or node.catalog):
+            raise ConnectorConfigurationError(
+                "Extraction predicate must use unqualified column names"
             )
     # A constant condition can bypass explicit full-table permission.
     for clause in expression.walk():

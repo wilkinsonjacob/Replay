@@ -63,10 +63,12 @@ class Engine:
         try:
             self._connection.close()
         finally:
-            if self._stage_dir:
-                self._stage_dir.cleanup()
-            if self._spill:
-                self._spill.cleanup()
+            try:
+                if self._stage_dir:
+                    self._stage_dir.cleanup()
+            finally:
+                if self._spill:
+                    self._spill.cleanup()
 
     def __enter__(self) -> Self:
         """Enter the engine context manager."""
