@@ -59,6 +59,38 @@ Replay provides a headless, token-bounded JSON CLI and Python API (`replay.agent
   ```
 - Row responses always include `offset`, `returned_rows`, `total_rows`, and `truncated`. Tune payload size with `--limit`, `--offset`, `--column`, and `--max-cell-chars`.
 
+## Optional Warm-Session MCP Server (`replay[mcp]`)
+
+When an AI client makes multiple follow-up calls against large datasets, install the optional `mcp` extra so Replay keeps a warm DuckDB session open instead of re-executing the SQL on every command:
+
+```sh
+uv sync --extra mcp
+# or
+pip install 'replay[mcp]'
+```
+
+Run over stdio (default) or streamable HTTP:
+
+```sh
+uv run replay mcp
+uv run replay mcp --transport streamable-http --host 127.0.0.1 --port 8000
+```
+
+Example MCP client config (`stdio`):
+
+```json
+{
+  "mcpServers": {
+    "replay": {
+      "command": "uv",
+      "args": ["run", "replay", "mcp"]
+    }
+  }
+}
+```
+
+Exposed tools: `open_session`, `list_sessions`, `get_pipeline`, `inspect_stage`, `inspect_anomalies`, `query_stage`, `diff_sql`, and `close_session`. All sessions are closed automatically when the server shuts down.
+
 ## Python API (`replay.agent`)
 
-The CLI commands are thin wrappers over `inspect_execution`, `inspect_stage`, `inspect_anomalies`, `query_stage`, `diff_executions`, and `error_payload`, which can also be mounted directly inside an MCP server or automated eval harness.
+The CLI commands and MCP server are thin wrappers over `inspect_execution`, `inspect_stage`, `inspect_anomalies`, `query_stage`, `diff_executions`, and `error_payload`, which can also be mounted directly inside an automated eval harness.
