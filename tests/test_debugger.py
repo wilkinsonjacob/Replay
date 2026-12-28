@@ -3269,3 +3269,34 @@ def test_details_uses_execution_sql_for_volatile_stage() -> None:
         report = dict(d.metric_report(filter_stage.id, "details"))
         assert report["Starting rows"] == "2"
         assert report["Remaining"] == "1"
+
+
+def test_filtered_page_total_is_cached_across_pages(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from replay.exploration import Filter
+
+    csv_path = tmp_path / "rows.csv"
+    csv_path.write_text(
+        "id,grp\n" + "\n".join(f"{i},a" for i in range(10)) + "\n", encoding="utf-8"
+    )
+    with Debugger() as d:
+        d.register("rows", csv_path)
+        d.run("SELECT * FROM rows")
+        view = Exploration(filters=(Filter("grp", "=", "a"),))
+        count_calls = 0
+        original = d._engine.execute
+
+        def spy(
+            sql: str, parameters: list[object] | None = None
+        ) -> duckdb.DuckDBPyConnection:
+            nonlocal count_calls
+            if sql.startswith("SELECT count(*)"):
+                count_calls += 1
+            return original(sql, parameters)
+
+        with patch.object(d._engine, "execute", side_effect=spy):
+            p1 = d.page(1, page=1, page_size=4, view=view)
+            p2 = d.page(1, page=2, page_size=4, view=view)
+        assert p1.total_rows == 10 and p2.total_rows == 10
+        assert count_calls == 1
