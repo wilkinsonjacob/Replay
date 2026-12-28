@@ -21,11 +21,15 @@ Use the up and down arrows in the pipeline to move between stages. The stage hea
 
 Press **/** to search stages, including folded groups, or **g** to jump by number. Use **Home** and **End** in the pipeline to reach the first and last stages. **Enter** focuses the inspector.
 
-The footer follows keyboard focus. In the pipeline, **←** and **→** fold or expand one group; **z** and **x** collapse or expand all groups. Row counts use K, M and B for thousands, millions and billions. Arrows show growth or reduction from the previous stage in the same branch.
+The footer follows keyboard focus. In the pipeline, **←** and **→** fold or expand one group; **z** and **x** collapse or expand all groups. Row counts use K, M and B for thousands, millions and billions. Arrows show growth or reduction from the previous stage in the same branch. Anomaly badges flag join fanout, low match rates, large filter drops, empty results and schema shifts right in the stage list and folded group headers.
+
+Under **Metrics**, use the culprit-row drill-down buttons (**Show unmatched left**, **Show duplicate keys**, **Show removed rows**) to inspect the exact rows behind a join or filter anomaly.
+
+Press **e** to open the **Edit & Fork** SQL scratchpad. Toggle SQL syntax highlighting with **Ctrl+L** (saved automatically; works without `textual[syntax]` via Pygments), format SQL with **F2**, cycle through tried forks with **Prev**/**Next**, and save to a `.sql` file with **Ctrl+S**. **Run & Compare** shows a unified SQL diff, row/schema deltas, and sample changed rows before you choose **Keep baseline** or **Adopt fork**.
 
 Use **[** and **]** to step between stages without leaving the inspector. Returning to a stage restores its tab, page, cursor and scroll position for this execution. **Esc** closes a dialog, cancels a load or returns to the pipeline. Press **f** to toggle the sidebar, **s** to focus the pipeline, **?** for help or **q** to quit.
 
-Press **,** to open Settings. Choose rows per page, sidebar width (25–44 columns or blank for automatic), theme and startup tab. **Save** writes your defaults to `settings.json` in Replay's per-user configuration directory for the next launch. **Esc** cancels. `--page-size` overrides the saved page size for one run without changing it.
+Press **,** to open Settings. Choose rows per page, sidebar width (25–44 columns or blank for automatic), theme, startup tab, and default SQL syntax highlighting. **Save** writes your defaults to `settings.json` in Replay's per-user configuration directory for the next launch. **Esc** cancels. `--page-size` overrides the saved page size for one run without changing it.
 
 ## Explore larger queries
 
@@ -94,7 +98,7 @@ Replay uses SQLGlot to plan supported SQL and DuckDB to materialize each stage l
 
 ## Use with LLMs and scripts
 
-Replay also ships headless, token-bounded JSON commands (`inspect`, `stage`, `anomalies`, `query`, and `diff`) for AI agents and automation:
+Replay also ships headless, token-bounded JSON commands (`inspect`, `stage`, `anomalies`, `query`, `lineage`, `report`, and `diff`) for AI agents and automation:
 
 ```sh
 uv run replay inspect examples/query.sql --data examples/data --json

@@ -36,7 +36,20 @@ Replay provides a headless, token-bounded JSON CLI and Python API (`replay.agent
    ```
    References `stage` (the target stage) and optionally `prev` (the preceding stage in the same branch). Only single read-only queries (`SELECT`, `WITH`, `UNION`, `VALUES`) are permitted.
 
-5. **Compare a Candidate Fix Against the Baseline**
+5. **Trace Column Lineage & NULL Spikes**
+   ```sh
+   replay lineage query.sql customer_tier --data data/ --json
+   ```
+   Reports where the column was `introduced`, `type_changed`, or `dropped`, plus per-stage NULL counts, rates, and `[SPIKE]` markers.
+
+6. **Export a Shareable Diagnostic Report**
+   ```sh
+   replay report query.sql --data data/ --output report.md
+   replay report query.sql --data data/ --json
+   ```
+   Generates a compact Markdown (and structured JSON) report containing the stage table, severity-ranked anomalies, culprit row samples, and original SQL (omit with `--no-sql`).
+
+7. **Compare a Candidate Fix Against the Baseline**
    ```sh
    replay diff before.sql after.sql --data data/ --json
    ```
@@ -89,8 +102,8 @@ Example MCP client config (`stdio`):
 }
 ```
 
-Exposed tools: `open_session`, `list_sessions`, `get_pipeline`, `inspect_stage`, `inspect_anomalies`, `query_stage`, `diff_sql`, and `close_session`. All sessions are closed automatically when the server shuts down.
+Exposed tools: `open_session`, `list_sessions`, `get_pipeline`, `inspect_stage`, `inspect_anomalies`, `query_stage`, `trace_column`, `export_report`, `diff_sql`, and `close_session`. All sessions are closed automatically when the server shuts down.
 
 ## Python API (`replay.agent`)
 
-The CLI commands and MCP server are thin wrappers over `inspect_execution`, `inspect_stage`, `inspect_anomalies`, `query_stage`, `diff_executions`, and `error_payload`, which can also be mounted directly inside an automated eval harness.
+The CLI commands and MCP server are thin wrappers over `inspect_execution`, `inspect_stage`, `inspect_anomalies`, `query_stage`, `trace_column`, `build_report`, `diff_executions`, and `error_payload`, which can also be mounted directly inside an automated eval harness.

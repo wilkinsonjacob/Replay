@@ -66,7 +66,15 @@ class HelpScreen(ModalScreen[None]):
                 "  1         Data rows at this stage\n"
                 "  2         SQL with changed lines highlighted\n"
                 "  3         Row changes, timing and diagnostics\n"
+                "            (with culprit-row drill-down buttons)\n"
                 "  4         Added, removed and retyped columns\n"
+                "\n"
+                "EDIT & FORK\n"
+                "  e         Open SQL Edit & Fork scratchpad\n"
+                "  Ctrl+L    Toggle SQL syntax highlighting (saved)\n"
+                "  F2        Format SQL (undoable)\n"
+                "  Ctrl+S    Save SQL script to a .sql file\n"
+                "  Prev/Next Cycle through tried fork history\n"
                 "\n"
                 "DATA GRID\n"
                 "  Enter     Cell or column actions\n"
@@ -81,9 +89,12 @@ class HelpScreen(ModalScreen[None]):
                 "  n         Next page\n"
                 "\n"
                 "APPLICATION\n"
-                "  ,         Settings for next launch\n"
+                "  ,         Settings (defaults for next launch)\n"
                 "  ?         Keyboard shortcuts\n"
-                "  q         Quit",
+                "  q         Quit\n"
+                "\n"
+                "Pipeline badges flag row fanout, low match rates,\n"
+                "large filter drops, empty results and schema shifts.",
                 markup=False,
             )
             yield Static(
