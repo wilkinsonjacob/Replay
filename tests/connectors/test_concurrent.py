@@ -1,5 +1,6 @@
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
+from unittest.mock import patch
 
 import pytest
 
@@ -227,3 +228,62 @@ def test_worker_count_is_bounded(tmp_path: Path) -> None:
         thread.join(timeout=10)
     assert not thread.is_alive() and not errors
     assert state["started"] == 3 and state["maximum"] == 2
+
+
+def test_extract_concurrently_stops_workers_on_keyboard_interrupt(
+    tmp_path: Path,
+) -> None:
+    started = Event()
+    observed_cancel = Event()
+
+    class InterruptConnector(Connector):
+        @property
+        def name(self) -> str:
+            return "interrupt-test"
+
+        @property
+        def connected(self) -> bool:
+            return True
+
+        def connect(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def new_worker(self) -> Connector:
+            return InterruptConnector()
+
+        def extract(
+            self,
+            request: ExtractionRequest,
+            destination: Path,
+            *,
+            on_progress: ProgressCallback | None = None,
+            cancel_event: Event | None = None,
+        ) -> ExtractionResult:
+            started.set()
+            if cancel_event is not None and cancel_event.wait(2):
+                observed_cancel.set()
+            raise ExtractionCancelledError("cancelled")
+
+    with (
+        patch(
+            "replay.connectors.concurrent.wait",
+            side_effect=lambda *args, **kwargs: (
+                started.wait(2),
+                (_ for _ in ()).throw(KeyboardInterrupt()),
+            ),
+        ),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        ExtractionManager(
+            InterruptConnector(), ExtractionLimits(max_concurrent_tables=2)
+        ).extract(
+            [
+                ExtractionRequest(TableReference("a"), full_table=True),
+                ExtractionRequest(TableReference("b"), full_table=True),
+            ],
+            tmp_path,
+        )
+    assert observed_cancel.is_set()

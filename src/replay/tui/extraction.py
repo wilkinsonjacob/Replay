@@ -1,7 +1,7 @@
 """Live preparation view for remote debugging."""
 
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from threading import Event, Lock
 from time import monotonic
 
@@ -116,7 +116,7 @@ class ExtractionApp(App[bool]):
         """Compose the progress header, table list, and footer."""
         yield Header()
         with Vertical(id="transfer"):
-            yield Static("Preparing execution", id="phase")
+            yield Static("Preparing execution", id="phase", markup=False)
             yield Static("", id="summary")
             with VerticalScroll(id="tables"):
                 for i, event in enumerate(self.state.snapshot()[1]):
@@ -131,6 +131,8 @@ class ExtractionApp(App[bool]):
 
     def on_resize(self, event: Resize) -> None:
         """Toggle compact layout for small terminals or many tables."""
+        if not self.query("#transfer"):
+            return
         compact = (
             event.size.height < 22
             or event.size.width < 70
@@ -144,13 +146,18 @@ class ExtractionApp(App[bool]):
         if theme in self.available_themes:
             self.theme = theme
         self.preparation_task = self.pool.submit(self.job)
-        self.set_interval(0.1, self.refresh_progress)
+        self._timer = self.set_interval(0.1, self.refresh_progress)
 
     def on_unmount(self) -> None:
         """Cancel any running job and shut down the worker pool."""
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.stop()
         if self.preparation_task is not None and not self.preparation_task.done():
             self.state.cancel.set()
-        self.pool.shutdown(wait=True)
+            wait([self.preparation_task], timeout=5.0)
+        wait_for_worker = self.preparation_task is None or self.preparation_task.done()
+        self.pool.shutdown(wait=wait_for_worker, cancel_futures=True)
 
     def action_cancel(self) -> None:
         """Request cancellation or close a failed extraction view."""
@@ -201,13 +208,21 @@ class ExtractionApp(App[bool]):
 
     def refresh_progress(self) -> None:
         """Redraw table progress and exit or display errors on completion."""
-        if self.failed or self.preparation_task is None:
+        if (
+            self.failed
+            or self.preparation_task is None
+            or not self.is_running
+            or not self.query("#phase")
+        ):
             return
-        phase, events = self.state.snapshot()
+        raw_phase, events = self.state.snapshot()
         elapsed = monotonic() - self.started
         spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(elapsed * 10) % 10]
-        if self.state.cancel.is_set():
-            phase = "Cancelling · waiting for active operations"
+        phase = (
+            "Cancelling · waiting for active operations"
+            if self.state.cancel.is_set()
+            else raw_phase
+        )
         heading = self.query_one("#phase", Static)
         heading.update(
             _row(
@@ -241,6 +256,9 @@ class ExtractionApp(App[bool]):
         summary.update(overall)
         if not self.preparation_task.done():
             return
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.stop()
         error = self.preparation_task.exception()
         if isinstance(error, ExtractionCancelledError) or (
             not error and self.state.cancel.is_set()
@@ -250,7 +268,7 @@ class ExtractionApp(App[bool]):
         if error:
             self.failed = True
             self.query_one("#transfer").add_class("compact")
-            self.query_one("#phase", Static).update(f"Failed while {phase.lower()}")
+            self.query_one("#phase", Static).update(f"Failed while {raw_phase.lower()}")
             self.query_one("#failure", Static).update(
                 str(error)
                 if isinstance(error, ReplayError)

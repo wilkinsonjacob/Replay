@@ -88,7 +88,15 @@ def _load_credentials(
         response = client.get_secret_value(SecretId=secret_name)
     except Exception:
         return _keyring_credentials(service, key, key2)
-    secret = json.loads(response["SecretString"])
+    secret_string = response.get("SecretString")
+    if not isinstance(secret_string, str):
+        raise CredentialError("Secret does not contain a SecretString payload")
+    try:
+        secret = json.loads(secret_string)
+    except json.JSONDecodeError:
+        raise CredentialError("SecretString is not valid JSON") from None
+    if not isinstance(secret, dict) or key not in secret or key2 not in secret:
+        raise CredentialError("Secret is missing required credential fields")
     user, password = secret[key], secret[key2]
     if not isinstance(user, str) or not isinstance(password, str):
         raise CredentialError("Secret fields must be strings")
@@ -172,7 +180,7 @@ class TeradataConfig:
                 key2=password_key,
             )
 
-        except ConnectorDependencyError:
+        except (ConnectorDependencyError, CredentialError):
             raise
         except Exception:
             raise CredentialError("Failed to retrieve Teradata credentials") from None
@@ -195,6 +203,7 @@ class TeradataConfig:
             logmech=logmech,
             database=database,
             encryptdata=encryptdata,
+            service=service,
         )
 
     def connection_parameters(self) -> dict[str, object]:

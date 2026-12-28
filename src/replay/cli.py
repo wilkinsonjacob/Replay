@@ -447,7 +447,7 @@ def debug(
             return
         state = Preparation(sources)
 
-        with TemporaryDirectory(prefix="replay-") as directory:
+        with TemporaryDirectory(prefix="replay-", dir=spill_dir) as directory:
 
             def prepare() -> None:
                 """Extract remote tables, run SQL stages, and optionally save a snapshot."""

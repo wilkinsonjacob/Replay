@@ -112,7 +112,8 @@ class Engine:
                 raise ValueError(f"Unsupported file format: {path.suffix!r}")
 
         self._connection.execute(
-            f"CREATE TABLE {table} AS SELECT * FROM {reader}(?)", [str(path)]
+            f"CREATE TABLE {table} AS SELECT * FROM {reader}(?, hive_partitioning=false)",
+            [str(path)],
         )
 
     def materialize(self, name: str, sql: str) -> None:

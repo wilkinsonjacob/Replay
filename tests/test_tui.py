@@ -31,7 +31,7 @@ from replay.debugger import Debugger
 from replay.engine import Engine
 from replay.exceptions import InspectionError, StageNotFoundError
 from replay.exploration import Exploration
-from replay.models import StageResult
+from replay.models import Operation, Stage, StageResult
 from replay.tui import ReplayApp
 from replay.tui.extraction import ExtractionApp, Preparation
 from replay.tui.screens import HelpScreen
@@ -42,6 +42,7 @@ from replay.tui.widgets import (
     SQLView,
     StageNavigator,
 )
+from replay.tui.widgets.stages import describe_stage
 
 
 @pytest.fixture(autouse=True)
@@ -2087,3 +2088,33 @@ async def test_navigation_reads_off_ui_thread(tui_debugger: Debugger) -> None:
             await pilot.press("down")
             await wait_for_stage(app, 2)
             assert threads and get_ident() not in threads
+
+
+@pytest.mark.asyncio
+async def test_select_stage_rejects_invalid_id_before_mutating_navigator(
+    tui_debugger: Debugger,
+) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        with pytest.raises(StageNotFoundError):
+            app.select_stage(999, background=True)
+        assert app.selected_stage_id == 1
+
+
+def test_describe_stage_handles_select_without_from() -> None:
+    stage = Stage(
+        id=1,
+        operation=Operation.SCAN,
+        name="Constant scan",
+        sql="SELECT 1 AS x",
+        output_table="stage_01",
+    )
+    assert describe_stage(stage) == "Constant scan"
+
+
+@pytest.mark.asyncio
+async def test_navigate_guard_after_shutdown(tui_debugger: Debugger) -> None:
+    app = ReplayApp(tui_debugger)
+    async with app.run_test():
+        pass
+    app._navigate(2)

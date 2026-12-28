@@ -234,6 +234,8 @@ class MetricsView(VerticalScroll):
         self, mode: str, report: Report, content: Text | None = None
     ) -> None:
         """Format and render report entries into the content widget."""
+        if not self.is_mounted or not self.query("#metrics-content"):
+            return
         if content is None:
             content = Text()
         target = self.query_one("#metrics-content", Static)

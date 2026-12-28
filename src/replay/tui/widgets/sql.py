@@ -119,6 +119,12 @@ class SQLView(VerticalScroll):
 
     def _reveal_change(self) -> None:
         """Scroll the view to reveal the first highlighted line."""
+        if (
+            not self.is_mounted
+            or not self.app.is_running
+            or not self.query("#sql-content")
+        ):
+            return
         # Wrapped SQL can occupy many more screen rows than source lines.
         content = self.query_one("#sql-content", Static)
         target = self._first_change - 1

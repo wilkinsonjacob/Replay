@@ -24,6 +24,7 @@ from replay.exceptions import (
     UnsupportedSQLError,
     VerificationError,
 )
+from replay.exploration import Exploration
 from replay.models import DataPage, ExecutionResult, Operation, Stage, StageResult
 from replay.planner import Planner
 
@@ -3141,3 +3142,63 @@ def test_deep_preview_survives_rollback_and_resets_on_rerun(tmp_path: Path) -> N
         assert d.preview(stage, offset=10000) == expected[10000:10100]
         d.run("SELECT id, k FROM events")
         assert d.preview(stage, offset=10000, limit=1) == ((10000, None),)
+
+
+def test_group_diagnostics_with_select_star(tmp_path: Path) -> None:
+    path = tmp_path / "items.csv"
+    path.write_text("a,b,c\n1,100,3\n1,100,3\n2,999,4\n", encoding="utf-8")
+    with Debugger() as d:
+        d.register("items", path)
+        result = d.run("SELECT * FROM items GROUP BY a, b, c")
+        agg_id = next(
+            s.stage.id
+            for s in result.stages
+            if s.stage.operation == Operation.AGGREGATE
+        )
+        report = dict(d.metric_report(agg_id, "details"))
+        assert report["Groups"] == "2"
+        assert report["Smallest"] == "1"
+        assert report["Mean"] == "1.50"
+        assert report["Largest"] == "2"
+
+
+def test_column_stats_handles_nan_inf_overflow_and_close_bigints() -> None:
+    with Debugger() as d:
+        d._engine.execute(
+            """CREATE TABLE edge AS SELECT * FROM (VALUES
+                (1.0::DOUBLE, -1e308::DOUBLE, 1000000000000000000::BIGINT),
+                ('nan'::DOUBLE, 1e308::DOUBLE, 1000000000000000001::BIGINT),
+                (2.0::DOUBLE, 0.0::DOUBLE, 1000000000000000000::BIGINT)
+            ) t(with_nan, overflow_span, close_big)"""
+        )
+        d._datasets["edge"] = Path("edge.parquet")
+        d.run("SELECT * FROM edge")
+        for col in ("with_nan", "overflow_span", "close_big"):
+            stats = d.column_stats(1, col, Exploration())
+            assert "Value distribution" in stats
+
+
+def test_constant_cte_stage_one_diagnostics() -> None:
+    with Debugger() as d:
+        d._engine.execute("CREATE TABLE t AS SELECT 1 AS x")
+        d._datasets["t"] = Path("t.parquet")
+        result = d.run("WITH a AS (SELECT 1 AS x) SELECT * FROM a JOIN t ON a.x = t.x")
+        assert result.stages[0].stage.operation == Operation.PROJECT
+        assert d.metric_report(1, "details") == ()
+        assert d.metric_report(1, "columns")
+
+
+def test_cross_schema_self_join_diagnostics() -> None:
+    with Debugger() as d:
+        d._engine.execute("CREATE SCHEMA s1; CREATE SCHEMA s2;")
+        d._engine.execute("CREATE TABLE s1.t AS SELECT 1 AS id UNION ALL SELECT 2")
+        d._engine.execute("CREATE TABLE s2.t AS SELECT 1 AS id UNION ALL SELECT 1")
+        d._datasets["s1.t"] = Path("s1_t.parquet")
+        d._datasets["s2.t"] = Path("s2_t.parquet")
+        result = d.run("SELECT * FROM s1.t JOIN s2.t ON s1.t.id = s2.t.id")
+        join_id = next(
+            s.stage.id for s in result.stages if s.stage.operation == Operation.JOIN
+        )
+        report = dict(d.metric_report(join_id, "details"))
+        assert report["Matched right"] == "2"
+        assert report["Matched left"] == "1"

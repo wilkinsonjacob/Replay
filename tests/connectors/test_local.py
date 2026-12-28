@@ -955,3 +955,17 @@ def test_local_max_date_is_a_clear_error(tmp_path: Path) -> None:
             ),
             tmp_path / "output.parquet",
         )
+
+
+def test_local_does_not_inject_hive_partition_columns(tmp_path: Path) -> None:
+    partition_dir = tmp_path / "env=prod"
+    partition_dir.mkdir()
+    (partition_dir / "input.csv").write_text("x\n1\n2\n", encoding="utf-8")
+    destination = tmp_path / "output.parquet"
+    with LocalFileConnector(partition_dir) as connector:
+        result = connector.extract(
+            ExtractionRequest(TableReference("input"), full_table=True),
+            destination,
+        )
+    assert result.columns == ("x",)
+    assert read_parquet(destination) == [(1,), (2,)]

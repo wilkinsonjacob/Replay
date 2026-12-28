@@ -104,25 +104,29 @@ def extract_concurrently(
         with ThreadPoolExecutor(max_workers=limits.max_concurrent_tables) as executor:
             pending: dict[Future[ExtractionResult], int] = {}
             next_index = 0
-            while pending or next_index < len(requests):
-                if cancel_event is not None and cancel_event.is_set():
-                    fail(ExtractionCancelledError("Extraction was cancelled"))
-                while (
-                    not stop.is_set()
-                    and next_index < len(requests)
-                    and len(pending) < limits.max_concurrent_tables
-                ):
-                    pending[executor.submit(run, next_index)] = next_index
-                    next_index += 1
-                if not pending:
-                    break
-                done, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
-                for future in done:
-                    index = pending.pop(future)
-                    try:
-                        results[index] = future.result()
-                    except BaseException as exc:
-                        fail(exc)
+            try:  # ruff: ignore[too-many-statements-in-try-clause]
+                while pending or next_index < len(requests):
+                    if cancel_event is not None and cancel_event.is_set():
+                        fail(ExtractionCancelledError("Extraction was cancelled"))
+                    while (
+                        not stop.is_set()
+                        and next_index < len(requests)
+                        and len(pending) < limits.max_concurrent_tables
+                    ):
+                        pending[executor.submit(run, next_index)] = next_index
+                        next_index += 1
+                    if not pending:
+                        break
+                    done, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        index = pending.pop(future)
+                        try:
+                            results[index] = future.result()
+                        except BaseException as exc:
+                            fail(exc)
+            except BaseException as exc:
+                fail(exc)
+                raise
         if first_error is not None:
             raise first_error
         if cancel_event is not None and cancel_event.is_set():
