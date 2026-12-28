@@ -21,7 +21,7 @@ class DebuggerError(ReplayError):
     """Base exception for debugger errors."""
 
 
-class DebuggerClosedError(ReplayError):
+class DebuggerClosedError(DebuggerError):
     """Raised when operating on a closed debugger."""
 
 
