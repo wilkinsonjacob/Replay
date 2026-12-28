@@ -22,6 +22,15 @@ class MetricsView(VerticalScroll):
             self.stage_id = stage_id
             self.mode = mode
 
+    class DrillDownRequested(Message):
+        """Request to inspect culprit rows behind a stage diagnostic count."""
+
+        def __init__(self, stage_id: int, kind: str) -> None:
+            """Initialize a culprit-row drill-down request."""
+            super().__init__()
+            self.stage_id = stage_id
+            self.kind = kind
+
     current: StageResult | None = None
     previous: StageResult | None = None
     _debugger: Debugger | None = None
@@ -61,6 +70,25 @@ class MetricsView(VerticalScroll):
                 "Pipeline",
             ):
                 yield Button(name, id="metrics-" + name.lower(), compact=True)
+        with Horizontal(id="metrics-actions"):
+            yield Button(
+                "Show unmatched left",
+                id="drill-unmatched_left",
+                compact=True,
+                variant="warning",
+            )
+            yield Button(
+                "Show duplicate keys",
+                id="drill-fanout",
+                compact=True,
+                variant="warning",
+            )
+            yield Button(
+                "Show removed rows",
+                id="drill-removed_rows",
+                compact=True,
+                variant="warning",
+            )
         yield Static("No stage selected", id="metrics-content", markup=False)
 
     def load(
@@ -101,13 +129,21 @@ class MetricsView(VerticalScroll):
         """Reset the metrics view to its empty state."""
         self.current = self.previous = self._debugger = None
         self._profile = ()
+        if self.query("#metrics-actions"):
+            self.query_one("#metrics-actions").display = False
         self.query_one("#metrics-content", Static).update("No stage selected")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Switch the active report when a menu button is pressed."""
+        """Switch the active report or trigger a culprit-row drill-down."""
         event.stop()
-        if event.button.id:
-            self._show(event.button.id.removeprefix("metrics-"))
+        if not event.button.id:
+            return
+        if event.button.id.startswith("drill-"):
+            if self.current is not None:
+                kind = event.button.id.removeprefix("drill-")
+                self.post_message(self.DrillDownRequested(self.current.stage.id, kind))
+            return
+        self._show(event.button.id.removeprefix("metrics-"))
 
     def _overview(
         self, current: StageResult, stages: tuple[StageResult, ...], total: float
@@ -182,8 +218,10 @@ class MetricsView(VerticalScroll):
         current = self.current
         if current is None:
             return
-        for button in self.query(Button):
+        for button in self.query_one("#metrics-menu").query(Button):
             button.variant = "primary" if button.id == "metrics-" + mode else "default"
+        if self.query("#metrics-actions"):
+            self.query_one("#metrics-actions").display = False
         content = Text()
         result = self._debugger.result if self._debugger else None
         stages = result.stages if result else (current,)
@@ -217,11 +255,52 @@ class MetricsView(VerticalScroll):
             return
         self.show_report(mode, report, content)
 
+    @staticmethod
+    def _parse_count(value: str | None) -> int:
+        """Parse a comma-formatted count from a diagnostic report, returning 0 if N/A."""
+        if value is None:
+            return 0
+        try:
+            return int(value.replace(",", ""))
+        except ValueError:
+            return 0
+
+    def _update_actions(self, mode: str, report: Report) -> None:
+        """Toggle culprit-row drill-down buttons for JOIN and FILTER detail reports."""
+        if not self.is_mounted or not self.query("#metrics-actions"):
+            return
+        bar = self.query_one("#metrics-actions")
+        unmatched_btn = self.query_one("#drill-unmatched_left", Button)
+        fanout_btn = self.query_one("#drill-fanout", Button)
+        removed_btn = self.query_one("#drill-removed_rows", Button)
+        unmatched_btn.display = fanout_btn.display = removed_btn.display = False
+        current = self.current
+        if mode != "details" or current is None:
+            bar.display = False
+            return
+        entries = dict(report)
+        if current.stage.operation == Operation.JOIN:
+            unmatched = self._parse_count(entries.get("Unmatched left"))
+            duplicates = self._parse_count(entries.get("Duplicate right keys"))
+            if unmatched > 0:
+                unmatched_btn.label = f"Show unmatched left ({unmatched:,})"
+                unmatched_btn.display = True
+            if duplicates > 0:
+                fanout_btn.label = f"Show duplicate keys ({duplicates:,})"
+                fanout_btn.display = True
+        elif current.stage.operation == Operation.FILTER and self.previous is not None:
+            removed = self.previous.row_count - current.row_count
+            if removed > 0:
+                removed_btn.label = f"Show removed rows ({removed:,})"
+                removed_btn.display = True
+        bar.display = unmatched_btn.display or fanout_btn.display or removed_btn.display
+
     def show_report(
         self, mode: str, report: Report, content: Text | None = None
     ) -> None:
         """Display a generated report and scroll to the top."""
         self._profile = report if mode == "profile" else ()
+        self._update_actions(mode, report)
         self._render_report(mode, report, content)
         self.scroll_home(animate=False)
 

@@ -35,6 +35,7 @@ from replay.models import Operation, Stage, StageResult
 from replay.tui import ReplayApp
 from replay.tui.extraction import ExtractionApp, Preparation
 from replay.tui.screens import HelpScreen
+from replay.tui.screens.explore import AnomalyRowsScreen
 from replay.tui.widgets import (
     DataView,
     MetricsView,
@@ -2118,3 +2119,80 @@ async def test_navigate_guard_after_shutdown(tui_debugger: Debugger) -> None:
     async with app.run_test():
         pass
     app._navigate(2)
+
+
+@pytest.mark.asyncio
+async def test_metrics_culprit_drill_down_join_and_filter(tmp_path: Path) -> None:
+    orders = tmp_path / "orders.csv"
+    customers = tmp_path / "customers.csv"
+    orders.write_text(
+        "order_id,customer_id,amount\n"
+        "1,10,100\n"
+        "2,20,200\n"
+        "3,30,\n"
+        "4,99,50\n",
+        encoding="utf-8",
+    )
+    customers.write_text(
+        "customer_id,name\n10,Alice\n10,Alice Dup\n20,Bob\n",
+        encoding="utf-8",
+    )
+    with Debugger() as db:
+        db.register("orders", orders)
+        db.register("customers", customers)
+        db.run(
+            "SELECT o.order_id, c.name, o.amount "
+            "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id "
+            "WHERE o.amount >= 100"
+        )
+        app = ReplayApp(db)
+        async with app.run_test(size=(100, 30)) as pilot:
+            # Stage 2: JOIN
+            app.select_stage(2)
+            await pilot.press("3")
+            await pilot.click("#metrics-details")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+
+            bar = app.query_one("#metrics-actions")
+            unmatched_btn = app.query_one("#drill-unmatched_left", Button)
+            fanout_btn = app.query_one("#drill-fanout", Button)
+            assert bar.display
+            assert unmatched_btn.display and "2" in str(unmatched_btn.label)
+            assert fanout_btn.display and "1" in str(fanout_btn.label)
+
+            await pilot.click("#drill-fanout")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+            assert isinstance(app.screen, AnomalyRowsScreen)
+            table = app.screen.query_one("#anomaly-table", DataTable)
+            assert table.row_count == 1
+            assert table.get_row_at(0) == ["10", "2"]
+
+            await pilot.press("escape")
+            assert not isinstance(app.screen, AnomalyRowsScreen)
+
+            await pilot.click("#metrics-overview")
+            await pilot.pause()
+            assert not app.query_one("#metrics-actions").display
+
+            # Stage 3: FILTER (drops NULL amount row 3 and row 4)
+            app.select_stage(3)
+            await pilot.click("#metrics-details")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+
+            removed_btn = app.query_one("#drill-removed_rows", Button)
+            assert removed_btn.display and "2" in str(removed_btn.label)
+            await pilot.click("#drill-removed_rows")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+            assert isinstance(app.screen, AnomalyRowsScreen)
+            removed_table = app.screen.query_one("#anomaly-table", DataTable)
+            assert removed_table.row_count == 2
+            order_ids = {removed_table.get_row_at(i)[0] for i in range(2)}
+            assert order_ids == {"3", "4"}
