@@ -2,11 +2,81 @@
 
 from typing import Any
 
+from pygments.lexers.sql import SqlLexer
+from pygments.token import Token, _TokenType
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static, TextArea
+
+_SQL_LEXER = SqlLexer(ensurenl=False)
+_BRACKETS = frozenset("()[]{}")
+
+
+def _sql_highlight_name(token_type: _TokenType, value: str) -> str | None:
+    """Map a Pygments SQL token to a TextArea theme syntax style name."""
+    if token_type in Token.Comment:
+        return "comment"
+    if token_type in Token.Keyword:
+        upper = value.upper()
+        if upper in {"TRUE", "FALSE"}:
+            return "boolean"
+        if upper == "NULL":
+            return "constant.builtin"
+        return "keyword"
+    if token_type in Token.Name.Builtin:
+        return "type.builtin"
+    if token_type in Token.Literal.String:
+        # Double-quoted SQL tokens are identifiers, not string literals.
+        if token_type in Token.Literal.String.Symbol:
+            return None
+        return "string"
+    if token_type in Token.Literal.Number.Float:
+        return "float"
+    if token_type in Token.Literal.Number:
+        return "number"
+    if token_type in Token.Operator.Word:
+        return "keyword.operator"
+    if token_type in Token.Operator:
+        return "operator"
+    if token_type in Token.Punctuation:
+        return "punctuation.bracket" if value in _BRACKETS else "punctuation.delimiter"
+    return None
+
+
+class SqlTextArea(TextArea):
+    """TextArea that highlights SQL via Pygments when tree-sitter is absent."""
+
+    def _build_highlight_map(self) -> None:
+        """Populate syntax highlights using tree-sitter or Pygments SQL lexing."""
+        super()._build_highlight_map()
+        if self._highlight_query or self.language != "sql":
+            return
+        highlights = self._highlights
+        row = 0
+        byte_col = 0
+        for token_type, value in _SQL_LEXER.get_tokens(self.document.text):
+            name = _sql_highlight_name(token_type, value)
+            parts = value.split("\n")
+            for idx, part in enumerate(parts):
+                if name and part:
+                    end_byte = byte_col + len(part.encode("utf-8"))
+                    row_highlights = highlights[row]
+                    if (
+                        row_highlights
+                        and row_highlights[-1][1] == byte_col
+                        and row_highlights[-1][2] == name
+                    ):
+                        start_byte = row_highlights[-1][0]
+                        row_highlights[-1] = (start_byte, end_byte, name)
+                    else:
+                        row_highlights.append((byte_col, end_byte, name))
+                if idx < len(parts) - 1:
+                    row += 1
+                    byte_col = 0
+                else:
+                    byte_col += len(part.encode("utf-8"))
 
 
 class EditSqlScreen(ModalScreen[str | None]):
@@ -50,7 +120,6 @@ class EditSqlScreen(ModalScreen[str | None]):
         super().__init__(classes="data-dialog")
         self._initial_sql = sql
         self._highlighting = syntax_highlighting
-        self._sql_available = False
 
     def compose(self) -> ComposeResult:
         """Compose the SQL editor and action buttons."""
@@ -61,7 +130,7 @@ class EditSqlScreen(ModalScreen[str | None]):
                 markup=False,
                 classes="dialog-hint",
             )
-            yield TextArea(
+            yield SqlTextArea(
                 self._initial_sql,
                 id="fork-sql-input",
                 show_line_numbers=True,
@@ -73,27 +142,23 @@ class EditSqlScreen(ModalScreen[str | None]):
                 yield Button("Run & Compare", id="compare", variant="primary")
 
     def _apply_highlighting(self, editor: TextArea) -> None:
-        """Apply the current syntax highlighting state to the editor and button."""
-        button = self.query_one("#toggle-highlight", Button)
-        if not self._sql_available:
-            editor.language = None
-            button.label = "Syntax: N/A"
-            button.disabled = True
-            return
+        """Apply the current syntax highlighting state while keeping cursor/scroll."""
+        cursor = editor.cursor_location
+        scroll = editor.scroll_offset
         editor.language = "sql" if self._highlighting else None
+        editor.move_cursor(cursor)
+        editor.scroll_to(x=scroll.x, y=scroll.y, animate=False)
+        button = self.query_one("#toggle-highlight", Button)
         button.label = "Syntax: On" if self._highlighting else "Syntax: Off"
 
     def on_mount(self) -> None:
         """Apply syntax highlighting and focus the SQL editor on open."""
         editor = self.query_one("#fork-sql-input", TextArea)
-        self._sql_available = "sql" in editor.available_languages
         self._apply_highlighting(editor)
         editor.focus()
 
     def action_toggle_highlighting(self) -> None:
         """Toggle SQL syntax highlighting and keep focus in the editor."""
-        if not self._sql_available:
-            return
         self._highlighting = not self._highlighting
         editor = self.query_one("#fork-sql-input", TextArea)
         self._apply_highlighting(editor)
