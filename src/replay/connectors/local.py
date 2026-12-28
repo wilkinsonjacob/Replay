@@ -1,6 +1,5 @@
 import logging
 import os
-import sys
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -113,7 +112,6 @@ class LocalFileConnector(Connector):
         destination = destination.parent.resolve() / destination.name
         rows = 0
         size = 0
-        table_created = False
         published = False
         result: ExtractionResult | None = None
 
@@ -158,31 +156,28 @@ class LocalFileConnector(Connector):
                 dir=destination.parent,
             ) as temporary:
                 temporary_path = Path(temporary) / "dataset.parquet"
-                connection.execute(
-                    f"""
-                   CREATE OR REPLACE TEMP TABLE
-                   replay_extraction AS
-                   {query}
-                   """,
-                    parameters,
+                connection.sql(query, params=parameters).write_parquet(
+                    str(temporary_path)
                 )
-                table_created = True
                 self._check_cancelled(cancel_event)
                 self._check_timeout(request, started)
                 count = connection.execute(
-                    "SELECT COUNT(*) FROM replay_extraction"
-                ).fetchone()
-                if count is None:
+                    "SELECT COUNT(*) FROM read_parquet(?, hive_partitioning=false)",
+                    [str(temporary_path)],
+                ).fetchall()
+                if not count:
                     raise ExtractionError("Failed to determine extracted row count")
-                rows = int(count[0])
+                rows = int(count[0][0])
                 self._validate_row_count(request, rows)
-                description = connection.execute(
-                    "SELECT * FROM replay_extraction LIMIT 0"
-                ).description
+                schema_result = connection.execute(
+                    "SELECT * FROM read_parquet(?, hive_partitioning=false) LIMIT 0",
+                    [str(temporary_path)],
+                )
+                description = schema_result.description
+                schema_result.fetchall()
                 if description is None:
                     raise ExtractionError("Failed to determine extracted columns")
                 columns = tuple(column[0] for column in description)
-                connection.table("replay_extraction").write_parquet(str(temporary_path))
                 size = temporary_path.stat().st_size
                 self._validate_size(request, size)
                 self._check_cancelled(cancel_event)
@@ -195,8 +190,6 @@ class LocalFileConnector(Connector):
                     size_bytes=size,
                     elapsed_seconds=perf_counter() - started,
                 )
-                connection.execute("DROP TABLE replay_extraction")
-                table_created = False
                 # Both operations fail if another process created the destination.
                 if os.name == "nt":
                     temporary_path.rename(destination)
@@ -223,16 +216,6 @@ class LocalFileConnector(Connector):
         except (ExtractionError, TableNotFoundError) as exc:
             emit_terminal(ExtractionStatus.FAILED, str(exc))
             raise
-        finally:
-            connection = self._connection
-            if connection is not None and table_created:
-                active_error = sys.exception()
-                try:
-                    connection.execute("DROP TABLE IF EXISTS replay_extraction")
-                except Exception as cleanup_error:
-                    if active_error is None:
-                        raise
-                    active_error.add_note(f"Extraction cleanup failed: {cleanup_error}")
 
     def _discover_datasets(self) -> dict[str, Path]:
         """Scan the directory for supported CSV and Parquet datasets."""

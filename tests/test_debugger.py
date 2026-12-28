@@ -3202,3 +3202,70 @@ def test_cross_schema_self_join_diagnostics() -> None:
         report = dict(d.metric_report(join_id, "details"))
         assert report["Matched right"] == "2"
         assert report["Matched left"] == "1"
+
+
+def test_profiles_chunked_wide_table_with_previous() -> None:
+    cols = ", ".join(
+        f"CASE WHEN i % 5 = 0 THEN NULL ELSE i + {j} END AS c{j}" for j in range(68)
+    )
+    with Debugger() as d:
+        d._engine.execute(f"CREATE TABLE wide AS SELECT {cols} FROM range(20) t(i)")
+        d._datasets["wide"] = Path("wide.parquet")
+        result = d.run("SELECT * FROM wide WHERE c0 IS NOT NULL")
+        report = d.metric_report(result.stages[-1].stage.id, "columns")
+        headers = [value for label, value in report if label == ""]
+        assert len(headers) == 68
+        assert headers[0].startswith("c0  /")
+        assert headers[-1].startswith("c67  /")
+        null_changes = [
+            value for label, value in report if label == "NULL count change"
+        ]
+        assert len(null_changes) == 68
+        assert all(change == "-4" for change in null_changes)
+
+
+def test_filter_diagnostics_single_pass_and_empty_join_short_circuit() -> None:
+    with Debugger() as d:
+        d._engine.execute(
+            "CREATE TABLE l AS SELECT * FROM (VALUES (1, 10), (2, 20), (3, 30)) t(id, v)"
+        )
+        d._engine.execute("CREATE TABLE r AS SELECT 1 AS id WHERE 1 = 0")
+        d._datasets["l"] = Path("l.parquet")
+        d._datasets["r"] = Path("r.parquet")
+        res = d.run("SELECT * FROM l WHERE id >= 2 AND v >= 30")
+        flt = d.metric_report(res.stages[-1].stage.id, "details")
+        assert ("Starting rows", "3") in flt
+        assert ("Condition 1", "id >= 2") in flt
+        assert ("Condition 2", "v >= 30") in flt
+        assert [v for k, v in flt if k == "Removed"] == ["1", "1"]
+        assert [v for k, v in flt if k == "Remaining"] == ["2", "1"]
+
+        join_res = d.run("SELECT * FROM l LEFT JOIN r ON l.id = r.id")
+        join_id = next(
+            s.stage.id for s in join_res.stages if s.stage.operation == Operation.JOIN
+        )
+        join_report = dict(d.metric_report(join_id, "details"))
+        assert join_report["Right rows"] == "0"
+        assert join_report["Matched left"] == "0"
+        assert join_report["Unmatched left"] == "3"
+        assert join_report["Duplicate right keys"] == "0"
+        assert join_report["Observed cardinality"] == "N/A"
+
+
+def test_details_uses_execution_sql_for_volatile_stage() -> None:
+    with Debugger() as d:
+        d._engine.execute(
+            "CREATE TABLE src AS SELECT 1 AS id, 5 AS v UNION ALL SELECT 2, 10"
+        )
+        d._datasets["src"] = Path("src.parquet")
+        res = d.run(
+            "CREATE VOLATILE TABLE v AS (SELECT * FROM src) WITH DATA; "
+            "SELECT * FROM v WHERE v > 6;"
+        )
+        filter_stage = next(
+            s.stage for s in res.stages if s.stage.operation == Operation.FILTER
+        )
+        assert filter_stage.execution_sql is not None
+        report = dict(d.metric_report(filter_stage.id, "details"))
+        assert report["Starting rows"] == "2"
+        assert report["Remaining"] == "1"

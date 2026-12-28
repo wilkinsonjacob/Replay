@@ -238,19 +238,18 @@ class Engine:
         if self.schema(left) != self.schema(right):
             return False
 
-        if self.count(left) != self.count(right):
+        left_count = self.count(left)
+        if left_count != self.count(right):
             return False
+        if left_count == 0:
+            return True
 
+        # With identical schemas and finite equal cardinalities, A \ B = ∅ implies B \ A = ∅.
         result = self.execute(f"""
                               SELECT NOT EXISTS (
                                   SELECT * FROM "{left}"
                                   EXCEPT ALL
                                   SELECT * FROM "{right}"
-                              )
-                              AND NOT EXISTS (
-                                  SELECT * FROM "{right}"
-                                  EXCEPT ALL
-                                  SELECT * FROM "{left}"
                               )
         """).fetchone()
 

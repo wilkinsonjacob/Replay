@@ -76,10 +76,20 @@ def _filters(engine: Engine, query: exp.Select, rows: int) -> Report:
     where = query.args["where"].this
     terms = list(where.flatten()) if isinstance(where, exp.And) else [where]
     report = [("", "Filters in written order"), ("Starting rows", f"{rows:,}")]
-    query.set("expressions", [exp.Count(this=exp.Star())])
-    for i, term in enumerate(terms, 1):
-        query.set("where", exp.Where(this=exp.and_(*terms[:i])))
-        remaining = int(_row(engine, _sql(query))[0])
+    query.set("where", None)
+    query.set(
+        "expressions",
+        [
+            exp.Filter(
+                this=exp.Count(this=exp.Star()),
+                expression=exp.Where(this=exp.and_(*terms[:i])),
+            )
+            for i in range(1, len(terms) + 1)
+        ],
+    )
+    counts = _row(engine, _sql(query))
+    for i, (term, remaining_raw) in enumerate(zip(terms, counts, strict=True), 1):
+        remaining = int(remaining_raw)
         report.extend(
             [
                 (f"Condition {i}", _sql(term)),
@@ -154,12 +164,15 @@ def _join(engine: Engine, query: exp.Select, left: int, output: int) -> Report:
         right.set("with_", query.args["with_"].copy())
     source = _sql(right)
     right_count = int(_row(engine, f"SELECT count(*) FROM ({source})")[0])
-    # A semi join counts each input row once, even for duplicate or composite keys.
-    semi = query.copy()
-    last = semi.args["joins"][-1]
-    last.set("side", None)
-    last.set("kind", "SEMI")
-    matched = int(_row(engine, f"SELECT count(*) FROM ({_sql(semi)})")[0])
+    if left == 0 or right_count == 0:
+        matched = 0
+    else:
+        # A semi join counts each input row once, even for duplicate or composite keys.
+        semi = query.copy()
+        last = semi.args["joins"][-1]
+        last.set("side", None)
+        last.set("kind", "SEMI")
+        matched = int(_row(engine, f"SELECT count(*) FROM ({_sql(semi)})")[0])
     missed = left - matched
     pairs = output - (missed if is_left else 0)
     report = [
@@ -176,11 +189,14 @@ def _join(engine: Engine, query: exp.Select, left: int, output: int) -> Report:
     # Group the physical right-side keys only for direct equality predicates.
     keys = _right_equality_keys(join.args["on"], alias)
     if keys:
-        nonnull = " AND ".join(f"{k} IS NOT NULL" for k in keys)
-        duplicates = _row(
-            engine,
-            f"SELECT count(*) FROM (SELECT 1 FROM ({source}) WHERE {nonnull} GROUP BY {', '.join(keys)} HAVING count(*)>1)",
-        )[0]
+        if right_count == 0:
+            duplicates = 0
+        else:
+            nonnull = " AND ".join(f"{k} IS NOT NULL" for k in keys)
+            duplicates = _row(
+                engine,
+                f"SELECT count(*) FROM (SELECT 1 FROM ({source}) WHERE {nonnull} GROUP BY {', '.join(keys)} HAVING count(*)>1)",
+            )[0]
         report.append(("Duplicate right keys", f"{duplicates:,}"))
     else:
         report.append(
@@ -239,7 +255,7 @@ def details(
 ) -> Report:
     """Return operation-specific diagnostics for a stage."""
     stage = current.stage
-    query = sqlglot.parse_one(stage.sql, read="duckdb")
+    query = sqlglot.parse_one(stage.execution_sql or stage.sql, read="duckdb")
     if not previous or not isinstance(query, exp.Select):
         return ()
     rows = previous.row_count
@@ -340,22 +356,54 @@ def profiles(
     report: list[tuple[str, str]] = []
     rows = current.row_count
     table = _quote(current.stage.output_table)
-    for name, dtype in engine.schema(current.stage.output_table):
+    schema = engine.schema(current.stage.output_table)
+    if not schema:
+        return ()
+
+    summary_chunk_size = 4
+    null_chunk_size = 64
+    summaries: list[tuple[Any, ...]] = []
+    for start in range(0, len(schema), summary_chunk_size):
+        chunk = schema[start : start + summary_chunk_size]
+        expressions: list[str] = []
+        widths: list[int] = []
+        for name, dtype in chunk:
+            col = _quote(name)
+            parts = [
+                f"count({col})",
+                f"count(DISTINCT {col})",
+                f"min({col})",
+                f"max({col})",
+            ]
+            if dtype.startswith(_NUMERIC_TYPES):
+                parts.extend([f"avg({col})", f"median({col})", f"stddev_pop({col})"])
+            elif dtype == "VARCHAR":
+                parts.append(f"count(*) FILTER (WHERE {col} = '')")
+            expressions.extend(parts)
+            widths.append(len(parts))
+        row = _row(engine, f"SELECT {', '.join(expressions)} FROM {table}")
+        offset = 0
+        for width in widths:
+            summaries.append(row[offset : offset + width])
+            offset += width
+
+    previous_nulls: dict[str, int] = {}
+    if previous is not None:
+        shared = list(
+            dict.fromkeys(name for name, _ in schema if name in previous.columns)
+        )
+        previous_table = _quote(previous.stage.output_table)
+        for start in range(0, len(shared), null_chunk_size):
+            names = shared[start : start + null_chunk_size]
+            expressions = [f"count(*) - count({_quote(name)})" for name in names]
+            row = _row(engine, f"SELECT {', '.join(expressions)} FROM {previous_table}")
+            for name, count in zip(names, row, strict=True):
+                previous_nulls[name] = int(count)
+
+    for (name, dtype), summary in zip(schema, summaries, strict=True):
         col = _quote(name)
         numeric = dtype.startswith(_NUMERIC_TYPES)
-        if numeric:
-            extras = f", avg({col}), median({col}), stddev_pop({col})"
-        elif dtype == "VARCHAR":
-            extras = f", count(*) FILTER (WHERE {col} = '')"
-        else:
-            extras = ""
-        valid, distinct, low, high, *stats = _row(
-            engine,
-            f"""
-            SELECT count({col}), count(DISTINCT {col}), min({col}), max({col}) {extras}
-            FROM {table}
-        """,
-        )
+        valid, distinct, low, high, *stats = summary
         nulls = rows - valid
         report.extend(
             [
@@ -365,11 +413,8 @@ def profiles(
                 ("Unique / non-null", percent(distinct, valid)),
             ]
         )
-        if previous and name in previous.columns:
-            before = _row(
-                engine,
-                f"SELECT count(*) - count({col}) FROM {_quote(previous.stage.output_table)}",
-            )[0]
+        if previous and name in previous_nulls:
+            before = previous_nulls[name]
             report.append(("NULL count change", f"{nulls - before:+,}"))
         elif previous:
             report.append(("New column NULLs", f"{nulls:,}"))
