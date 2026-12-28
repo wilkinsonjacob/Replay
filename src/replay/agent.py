@@ -725,76 +725,61 @@ def _capture_run(
     )
 
 
-def diff_executions(
+def diff_with_debugger(
+    debugger: Debugger,
     left_sql: str,
     right_sql: str,
     *,
-    data: Path | None = None,
-    snapshot: Path | None = None,
     dialect: str = "duckdb",
     sample_limit: int = 5,
     max_cell_chars: int = 200,
 ) -> dict[str, Any]:
-    """Compare two SQL queries on the same local dataset directory or snapshot."""
+    """Compare two SQL queries using an already-populated Debugger session."""
     if sample_limit < 1:
         raise ValueError("sample_limit must be positive")
-    if (data is None) == (snapshot is None):
-        raise ValueError("Provide exactly one of --data or --snapshot")
-    from replay.snapshots import load_snapshot
-
-    with Debugger() as debugger:
-        if snapshot is not None:
-            debugger.register_extractions(load_snapshot(snapshot))
-        else:
-            assert data is not None
-            datasets = debugger.register_directory(data)
-            if not datasets:
-                raise ValueError("No CSV or Parquet datasets found")
-        left = _capture_run(
-            debugger, left_sql, dialect=dialect, table_name="__replay_diff_left"
+    left = _capture_run(
+        debugger, left_sql, dialect=dialect, table_name="__replay_diff_left"
+    )
+    try:
+        right = _capture_run(
+            debugger, right_sql, dialect=dialect, table_name="__replay_diff_right"
         )
-        try:
-            right = _capture_run(
-                debugger, right_sql, dialect=dialect, table_name="__replay_diff_right"
+        equivalent = debugger._engine.equivalent(left.final_table, right.final_table)
+        schema_delta = _schema_diff(right.final_schema, left.final_schema)
+        only_left: dict[str, Any] | None = None
+        only_right: dict[str, Any] | None = None
+        if not equivalent and not any(schema_delta.values()):
+            l_tbl, r_tbl = _quote(left.final_table), _quote(right.final_table)
+            lc = debugger._engine.execute(
+                f"SELECT * FROM {l_tbl} EXCEPT ALL SELECT * FROM {r_tbl} LIMIT ?",
+                [sample_limit],
             )
-            equivalent = debugger._engine.equivalent(
-                left.final_table, right.final_table
+            l_cols = [d[0] for d in (lc.description or ())]
+            l_rows = lc.fetchall()
+            only_left = _rows_payload(
+                l_cols,
+                l_rows,
+                total_rows=None,
+                truncated=len(l_rows) == sample_limit,
+                max_cell_chars=max_cell_chars,
             )
-            schema_delta = _schema_diff(right.final_schema, left.final_schema)
-            only_left: dict[str, Any] | None = None
-            only_right: dict[str, Any] | None = None
-            if not equivalent and not any(schema_delta.values()):
-                l_tbl, r_tbl = _quote(left.final_table), _quote(right.final_table)
-                lc = debugger._engine.execute(
-                    f"SELECT * FROM {l_tbl} EXCEPT ALL SELECT * FROM {r_tbl} LIMIT ?",
-                    [sample_limit],
-                )
-                l_cols = [d[0] for d in (lc.description or ())]
-                l_rows = lc.fetchall()
-                only_left = _rows_payload(
-                    l_cols,
-                    l_rows,
-                    total_rows=None,
-                    truncated=len(l_rows) == sample_limit,
-                    max_cell_chars=max_cell_chars,
-                )
-                rc = debugger._engine.execute(
-                    f"SELECT * FROM {r_tbl} EXCEPT ALL SELECT * FROM {l_tbl} LIMIT ?",
-                    [sample_limit],
-                )
-                r_cols = [d[0] for d in (rc.description or ())]
-                r_rows = rc.fetchall()
-                only_right = _rows_payload(
-                    r_cols,
-                    r_rows,
-                    total_rows=None,
-                    truncated=len(r_rows) == sample_limit,
-                    max_cell_chars=max_cell_chars,
-                )
-        finally:
-            debugger._engine.drop(left.final_table, if_exists=True)
-            if "right" in locals():
-                debugger._engine.drop(right.final_table, if_exists=True)
+            rc = debugger._engine.execute(
+                f"SELECT * FROM {r_tbl} EXCEPT ALL SELECT * FROM {l_tbl} LIMIT ?",
+                [sample_limit],
+            )
+            r_cols = [d[0] for d in (rc.description or ())]
+            r_rows = rc.fetchall()
+            only_right = _rows_payload(
+                r_cols,
+                r_rows,
+                total_rows=None,
+                truncated=len(r_rows) == sample_limit,
+                max_cell_chars=max_cell_chars,
+            )
+    finally:
+        debugger._engine.drop(left.final_table, if_exists=True)
+        if "right" in locals():
+            debugger._engine.drop(right.final_table, if_exists=True)
 
     first_divergence: int | None = None
     for idx in range(max(len(left.stages), len(right.stages))):
@@ -832,6 +817,41 @@ def diff_executions(
         "sample_only_in_left": only_left,
         "sample_only_in_right": only_right,
     }
+
+
+def diff_executions(
+    left_sql: str,
+    right_sql: str,
+    *,
+    data: Path | None = None,
+    snapshot: Path | None = None,
+    dialect: str = "duckdb",
+    sample_limit: int = 5,
+    max_cell_chars: int = 200,
+) -> dict[str, Any]:
+    """Compare two SQL queries on the same local dataset directory or snapshot."""
+    if sample_limit < 1:
+        raise ValueError("sample_limit must be positive")
+    if (data is None) == (snapshot is None):
+        raise ValueError("Provide exactly one of --data or --snapshot")
+    from replay.snapshots import load_snapshot
+
+    with Debugger() as debugger:
+        if snapshot is not None:
+            debugger.register_extractions(load_snapshot(snapshot))
+        else:
+            assert data is not None
+            datasets = debugger.register_directory(data)
+            if not datasets:
+                raise ValueError("No CSV or Parquet datasets found")
+        return diff_with_debugger(
+            debugger,
+            left_sql,
+            right_sql,
+            dialect=dialect,
+            sample_limit=sample_limit,
+            max_cell_chars=max_cell_chars,
+        )
 
 
 _ERROR_CODES: list[tuple[type[BaseException], str, str]] = [

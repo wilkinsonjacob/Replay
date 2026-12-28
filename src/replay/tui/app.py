@@ -23,12 +23,13 @@ from textual.widgets import (
 )
 from textual.widgets._footer import FooterKey
 
-from replay.agent import inspect_anomalies
+from replay.agent import diff_with_debugger, inspect_anomalies
 from replay.debugger import Debugger
 from replay.exceptions import DebuggerClosedError, ReplayError, StageNotFoundError
 from replay.exploration import Exploration, Filter
 from replay.models import Operation, StageResult
 from replay.tui.screens import HelpScreen
+from replay.tui.screens.edit import EditSqlScreen, ForkDiffScreen
 from replay.tui.screens.explore import AnomalyRowsScreen, DataDetail
 from replay.tui.screens.find import FindScreen
 from replay.tui.screens.settings import Settings, SettingsScreen
@@ -122,6 +123,7 @@ class ReplayApp(App[None]):
         Binding("s", "focus_stages", "Stages"),
         Binding("slash", "find_stage(False)", "Find"),
         Binding("g", "find_stage(True)", "Jump", show=False),
+        Binding("e", "edit_sql", "Edit"),
         Binding("left_square_bracket", "step(-1)", "Previous stage", show=False),
         Binding("right_square_bracket", "step(1)", "Next stage", show=False),
         Binding("f", "toggle_sidebar", "Sidebar"),
@@ -912,6 +914,46 @@ class ReplayApp(App[None]):
 
         prompt = "Stage number" if number else "Find stage, operation, table or CTE"
         self.push_screen(FindScreen(prompt, choices, number=number), jump)
+
+    def action_edit_sql(self) -> None:
+        """Open the SQL Edit & Fork scratchpad and compare changes against baseline."""
+        debugger = self._debugger
+        result = debugger.result if debugger is not None else None
+        if debugger is None or result is None or self._job is not None:
+            return
+        baseline_sql = result.original_sql
+
+        def on_submitted(edited_sql: str | None) -> None:
+            if edited_sql is None or edited_sql.strip() == baseline_sql.strip():
+                return
+
+            def run_diff() -> Callable[[], None]:
+                try:
+                    diff = diff_with_debugger(debugger, baseline_sql, edited_sql)
+                except Exception:
+                    debugger.run(baseline_sql, verify=False)
+                    raise
+
+                def on_choice(adopt: bool | None) -> None:
+                    if adopt:
+                        self.load_execution()
+                        self.notify("Adopted forked SQL")
+                        return
+
+                    def restore_baseline() -> Callable[[], None]:
+                        debugger.run(baseline_sql, verify=False)
+                        return self.load_execution
+
+                    self._start_job("Restoring baseline", restore_baseline)
+
+                def show_diff() -> None:
+                    self.push_screen(ForkDiffScreen(diff), on_choice)
+
+                return show_diff
+
+            self._start_job("Comparing fork", run_diff)
+
+        self.push_screen(EditSqlScreen(baseline_sql), on_submitted)
 
     def action_step(self, delta: int) -> None:
         """Move the stage selection by a relative step."""
