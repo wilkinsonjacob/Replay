@@ -168,6 +168,81 @@ def _parse_metric_int(value: str | None) -> int | None:
         return None
 
 
+_LARGE_FILTER_DROP_RATIO = 0.1
+_SLOWEST_STAGE_SHARE = 0.5
+
+
+def stage_anomaly_summary(
+    stages: tuple[StageResult, ...],
+) -> dict[int, tuple[str, str, str]]:
+    """Compute zero-query (badge, severity, summary) annotations for loaded stages."""
+    loaded_by_id = {item.stage.id: item for item in stages}
+    total_ms = sum(item.execution_time_ms for item in stages)
+    slowest_id = (
+        max(stages, key=lambda item: item.execution_time_ms).stage.id
+        if len(stages) >= 3 and total_ms >= 1.0
+        else None
+    )
+    badges: dict[int, tuple[str, str, str]] = {}
+    for item in stages:
+        stage = item.stage
+        prev = (
+            loaded_by_id.get(stage.id - 1)
+            if stage.id > 1 and not stage.starts_branch
+            else None
+        )
+        if prev is not None:
+            if prev.row_count > 0 and item.row_count == 0:
+                badges[stage.id] = (
+                    "!",
+                    "high",
+                    f"Dropped all rows ({prev.row_count:,} -> 0)",
+                )
+                continue
+            if (
+                stage.operation == Operation.JOIN
+                and prev.row_count > 0
+                and item.row_count > prev.row_count
+            ):
+                ratio = item.row_count / prev.row_count
+                severity = (
+                    "high"
+                    if ratio >= 1.5 or item.row_count - prev.row_count >= 10
+                    else "medium"
+                )
+                badges[stage.id] = (
+                    "×",
+                    severity,
+                    f"Join fanout ({ratio:.2f}x)",
+                )
+                continue
+            if (
+                stage.operation
+                in (Operation.FILTER, Operation.HAVING, Operation.QUALIFY)
+                and prev.row_count > 0
+                and item.row_count / prev.row_count <= _LARGE_FILTER_DROP_RATIO
+            ):
+                pct = (prev.row_count - item.row_count) / prev.row_count * 100
+                badges[stage.id] = (
+                    "!",
+                    "medium",
+                    f"Removed {pct:.1f}% of rows",
+                )
+                continue
+        if (
+            stage.id == slowest_id
+            and total_ms > 0
+            and item.execution_time_ms / total_ms >= _SLOWEST_STAGE_SHARE
+        ):
+            share = item.execution_time_ms / total_ms * 100
+            badges[stage.id] = (
+                "*",
+                "low",
+                f"Slowest stage ({share:.0f}% of time)",
+            )
+    return badges
+
+
 def _detect_anomalies(
     debugger: Debugger,
     *,
