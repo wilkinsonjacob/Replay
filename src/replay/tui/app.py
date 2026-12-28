@@ -23,12 +23,13 @@ from textual.widgets import (
 )
 from textual.widgets._footer import FooterKey
 
+from replay.agent import inspect_anomalies
 from replay.debugger import Debugger
 from replay.exceptions import DebuggerClosedError, ReplayError, StageNotFoundError
 from replay.exploration import Exploration, Filter
 from replay.models import Operation, StageResult
 from replay.tui.screens import HelpScreen
-from replay.tui.screens.explore import DataDetail
+from replay.tui.screens.explore import AnomalyRowsScreen, DataDetail
 from replay.tui.screens.find import FindScreen
 from replay.tui.screens.settings import Settings, SettingsScreen
 from replay.tui.widgets import (
@@ -366,6 +367,46 @@ class ReplayApp(App[None]):
             return lambda: self.query_one(MetricsView).show_report(event.mode, report)
 
         self._start_job(f"Calculating {event.mode}", calculate)
+
+    def on_metrics_view_drill_down_requested(
+        self, event: MetricsView.DrillDownRequested
+    ) -> None:
+        """Load culprit rows for a join or filter diagnostic on the worker thread."""
+        debugger = self._debugger
+        if debugger is None or self._job or event.stage_id != self._selected_stage_id:
+            return
+        labels = {
+            "unmatched_left": "Unmatched left rows",
+            "fanout": "Duplicate right join keys",
+            "removed_rows": "Removed filter rows",
+        }
+        title = f"{labels.get(event.kind, event.kind)} · Stage {event.stage_id:02d}"
+
+        def fetch() -> Callable[[], None]:
+            """Query culprit rows on the background thread."""
+            payload = inspect_anomalies(
+                debugger,
+                event.stage_id,
+                kind=event.kind,
+                limit=self._page_size,
+            )
+            block = payload["data"]
+
+            def show_modal() -> None:
+                """Open the culprit-rows modal table."""
+                self.push_screen(
+                    AnomalyRowsScreen(
+                        title,
+                        block["columns"],
+                        block["rows"],
+                        total_rows=block["total_rows"],
+                        truncated=block["truncated"],
+                    )
+                )
+
+            return show_modal
+
+        self._start_job(title, fetch)
 
     def on_data_view_requested(self, event: DataView.Requested) -> None:
         """Run a background data stats, export, or query job."""

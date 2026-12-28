@@ -266,3 +266,16 @@ DataDetail > Vertical {
 .compact #metrics-profile {
     min-width: 9;
 }
+
+#metrics-actions {
+    height: auto;
+    padding: 0 2;
+    display: none;
+}
+
+#metrics-actions Button {
+    margin-right: 1;
+    min-width: 0;
+    height: 1;
+    border: none;
+}

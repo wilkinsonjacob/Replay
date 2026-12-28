@@ -4,7 +4,15 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Key
 from textual.geometry import Offset
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, OptionList, Select, SelectionList, Static
+from textual.widgets import (
+    Button,
+    DataTable,
+    Input,
+    OptionList,
+    Select,
+    SelectionList,
+    Static,
+)
 from textual.widgets.option_list import Option
 
 from replay.exploration import Filter
@@ -372,3 +380,69 @@ class DataDetail(ModalScreen[None]):
             self.action_copy()
         else:
             self.dismiss()
+
+
+class AnomalyRowsScreen(ModalScreen[None]):
+    """Modal table showing actual culprit rows from a metric drill-down."""
+
+    BINDINGS = [("escape", "dismiss", "Close")]
+    DEFAULT_CSS = """
+    AnomalyRowsScreen {
+        align: center middle;
+    }
+    AnomalyRowsScreen > Vertical {
+        width: 90%;
+        max-width: 120;
+        height: 80%;
+        max-height: 30;
+        padding: 0 1;
+        border: round $primary;
+        background: $surface;
+    }
+    AnomalyRowsScreen DataTable {
+        height: 1fr;
+    }
+    """
+
+    def __init__(
+        self,
+        heading: str,
+        columns: list[str],
+        rows: list[list[object]],
+        *,
+        total_rows: int,
+        truncated: bool,
+    ) -> None:
+        """Initialize the culprit-rows modal with tabular drill-down results."""
+        super().__init__(classes="data-dialog")
+        self.heading = heading
+        self.columns = columns
+        self.rows = rows
+        self.total_rows = total_rows
+        self.truncated = truncated
+
+    def compose(self) -> ComposeResult:
+        """Compose the heading, summary hint, scrollable DataTable, and Close button."""
+        hint = (
+            f"Showing {len(self.rows):,} of {self.total_rows:,} rows · Esc to close"
+            if self.truncated
+            else f"{self.total_rows:,} {'row' if self.total_rows == 1 else 'rows'} · Esc to close"
+        )
+        with Vertical():
+            yield Static(self.heading, markup=False, classes="dialog-title")
+            yield Static(hint, markup=False, classes="dialog-hint")
+            yield DataTable(id="anomaly-table", zebra_stripes=True)
+            with Horizontal():
+                yield Button("Close", id="close", variant="primary")
+
+    def on_mount(self) -> None:
+        """Populate the DataTable with drill-down columns and rows."""
+        table = self.query_one("#anomaly-table", DataTable)
+        table.add_columns(*self.columns)
+        for row in self.rows:
+            table.add_row(*("NULL" if value is None else str(value) for value in row))
+        table.focus()
+
+    def on_button_pressed(self) -> None:
+        """Close the modal when Close is pressed."""
+        self.dismiss()
