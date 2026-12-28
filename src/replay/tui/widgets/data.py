@@ -84,6 +84,17 @@ class PreviewTable(DataTable[Text]):
         )
 
 
+class _ChipButton(Button):
+    """Chip button carrying its target view to avoid recompose index races."""
+
+    def __init__(
+        self, label: Text, target: Exploration, *, id: str, tooltip: str
+    ) -> None:
+        """Initialize a chip button with the exploration view it applies."""
+        super().__init__(label, id=id, tooltip=tooltip, compact=True)
+        self.target = target
+
+
 class ViewChips(HorizontalScroll):
     """Removable chips summarizing active exploration settings."""
 
@@ -94,9 +105,12 @@ class ViewChips(HorizontalScroll):
 
     def compose(self) -> ComposeResult:
         """Compose a removable chip button for each active exploration setting."""
-        for index, (label, _) in enumerate(self.changes):
-            yield Button(
-                Text(f"{label} ×"), id=f"remove-{index}", tooltip=label, compact=True
+        for index, (label, target) in enumerate(self.changes):
+            yield _ChipButton(
+                Text(f"{label} ×"),
+                target,
+                id=f"remove-{index}",
+                tooltip=label,
             )
 
     def set_view(self, view: Exploration) -> None:
@@ -344,11 +358,12 @@ class DataView(Vertical):
                 self.request_next_page()
             case "clear-exploration":
                 self.action_explore("reset")
-            case str(key) if key.startswith("remove-") and self._page:
-                _, view = self.query_one(ViewChips).changes[
-                    int(key.removeprefix("remove-"))
-                ]
-                self.post_message(self.Requested(self._page, view))
+            case str(key) if (
+                key.startswith("remove-")
+                and self._page
+                and isinstance(event.button, _ChipButton)
+            ):
+                self.post_message(self.Requested(self._page, event.button.target))
 
     def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
         """Move the cursor to the clicked column and open the action menu."""

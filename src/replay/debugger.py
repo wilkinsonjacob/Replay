@@ -1,4 +1,5 @@
 import csv
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import replace
@@ -254,7 +255,11 @@ class Debugger:
         inspect = {"columns": profiles, "details": details}.get(mode)
         if inspect is None:
             raise ValueError(f"Unknown report: {mode}")
-        previous = None if current.stage.starts_branch else self.get_stage(stage_id - 1)
+        previous = (
+            None
+            if current.stage.starts_branch or stage_id == 1
+            else self.get_stage(stage_id - 1)
+        )
         return inspect(self._engine, current, previous)
 
     def schema(
@@ -390,6 +395,16 @@ class Debugger:
         stage = self.get_stage(stage_id)
         if column not in stage.columns:
             raise ValueError(f"Unknown column: {column}")
+        try:
+            return self._column_stats(stage, column, view)
+        except duckdb.Error as exc:
+            raise InspectionError(
+                f"Failed to compute statistics for column {column!r} in stage {stage_id}: {exc}"
+            ) from exc
+
+    def _column_stats(self, stage: StageResult, column: str, view: Exploration) -> str:
+        """Compute formatted summary statistics and distribution for a validated column."""
+        stage_id = stage.stage.id
         key = _quote(column)
         source, params = view.source(stage)
         count, distinct, nulls, low, high = self._engine.execute(
@@ -409,18 +424,28 @@ class Debugger:
         numeric = dtype_upper in self._NUMERIC_TYPES or dtype_upper.startswith(
             "DECIMAL"
         )
-        if count == 0:
-            lines.append("No matching rows")
-        elif (
+        lo = hi = span = math.nan
+        if (
             numeric
             and count > nulls
             and low is not None
             and high is not None
             and low != high
         ):
+            try:
+                lo, hi = float(low), float(high)
+                span = hi - lo
+            except (TypeError, ValueError, OverflowError):
+                lo = hi = span = math.nan
+        if count == 0:
+            lines.append("No matching rows")
+        elif (
+            math.isfinite(lo)
+            and math.isfinite(hi)
+            and math.isfinite(span)
+            and span > 0
+        ):
             clause = " WHERE " if " WHERE " not in source else " AND "
-            lo, hi = float(low), float(high)
-            span = hi - lo
             buckets = self._engine.execute(
                 f"""
                 SELECT bucket, count(*) FROM (
@@ -428,6 +453,7 @@ class Debugger:
                         (try_cast({key} AS DOUBLE) - ?) * 10 / ?
                     ) AS INTEGER))) AS bucket
                     {source}{clause}{key} IS NOT NULL
+                    AND isfinite(try_cast({key} AS DOUBLE))
                 ) GROUP BY 1 ORDER BY 1
                 """,
                 [lo, span, *params],

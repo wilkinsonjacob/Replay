@@ -94,14 +94,17 @@ def _filters(engine: Engine, query: exp.Select, rows: int) -> Report:
 def _groups(engine: Engine, query: exp.Select, rows: int) -> Report:
     """Summarize group size distribution for an aggregate stage."""
     # Preserve SELECT aliases and positional GROUP BY expressions.
-    query.append("expressions", exp.Count(this=exp.Star()))
-    cols = ", ".join(f"v{i}" for i in range(len(query.expressions) - 1))
+    names = {r[0].lower() for r in engine.execute(f"DESCRIBE {_sql(query)}").fetchall()}
+    marker = "__replay_group_size"
+    while marker in names:
+        marker += "_"
+    query.append("expressions", exp.alias_(exp.Count(this=exp.Star()), marker))
     data = _row(
         engine,
         f"""
-        SELECT count(*), min(n), avg(n), max(n), count(*) FILTER (WHERE n=1),
-               count(*) FILTER (WHERE n BETWEEN 2 AND 10), count(*) FILTER (WHERE n BETWEEN 11 AND 100), count(*) FILTER (WHERE n>100)
-        FROM ({_sql(query)}) AS sizes({cols}, n)
+        SELECT count(*), min({marker}), avg({marker}), max({marker}), count(*) FILTER (WHERE {marker}=1),
+               count(*) FILTER (WHERE {marker} BETWEEN 2 AND 10), count(*) FILTER (WHERE {marker} BETWEEN 11 AND 100), count(*) FILTER (WHERE {marker}>100)
+        FROM ({_sql(query)}) AS sizes
     """,
     )
     count, low, mean, high, single, small, medium, large = data
@@ -189,20 +192,33 @@ def _join(engine: Engine, query: exp.Select, left: int, output: int) -> Report:
         names = {r[0].lower() for r in engine.execute(f"DESCRIBE {source}").fetchall()}
         while marker in names:
             marker += "_"
+        used_aliases = {
+            t.alias_or_name.lower()
+            for t in query.find_all(exp.Table)
+            if t.alias_or_name
+        }
+        right_alias = "__replay_right"
+        while right_alias in used_aliases:
+            right_alias += "_"
         numbered = exp.select("*", f"row_number() over () AS {marker}").from_(
             table.copy()
         )
-        join.set("this", numbered.subquery(alias=exp.to_identifier(alias, quoted=True)))
+        join.set(
+            "this", numbered.subquery(alias=exp.to_identifier(right_alias, quoted=True))
+        )
+        expected_db = (
+            "" if not isinstance(table, exp.Table) or table.alias else table.db.lower()
+        )
         for column in join.args["on"].find_all(exp.Column):
             if (
                 column.table.lower() == alias.lower()
-                and isinstance(table, exp.Table)
-                and column.db.lower() == table.db.lower()
+                and column.db.lower() == expected_db
             ):
+                column.set("table", exp.to_identifier(right_alias, quoted=True))
                 column.set("db", None)
         join.set("side", None)
         join.set("kind", "INNER")
-        query.set("expressions", [exp.column(marker, table=alias, quoted=True)])
+        query.set("expressions", [exp.column(marker, table=right_alias, quoted=True)])
         used = int(
             _row(engine, f"SELECT count(DISTINCT {marker}) FROM ({_sql(query)})")[0]
         )

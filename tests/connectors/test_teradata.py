@@ -1246,3 +1246,24 @@ def test_missing_keyring_credentials() -> None:
         pytest.raises(CredentialError),
     ):
         TeradataConfig(host="example").connection_parameters()
+
+
+def test_from_secret_preserves_service_and_credential_errors() -> None:
+    aws = Mock()
+    aws.client.return_value.get_secret_value.return_value = {
+        "SecretString": '{"username":"demo","password":"secret"}'
+    }
+    with patch("replay.connectors.teradata.import_module", return_value=aws):
+        config = TeradataConfig.from_secret(
+            host="example",
+            secret_name="my-secret",
+            service="custom-service",
+        )
+    assert config.service == "custom-service"
+
+    aws.client.return_value.get_secret_value.return_value = {"SecretString": "not-json"}
+    with (
+        patch("replay.connectors.teradata.import_module", return_value=aws),
+        pytest.raises(CredentialError, match="not valid JSON"),
+    ):
+        TeradataConfig.from_secret(host="example", secret_name="my-secret")

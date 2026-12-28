@@ -2083,3 +2083,27 @@ def test_nested_cte_stages_preserve_outer_scope() -> None:
         for stage in stages:
             engine.materialize(stage.output_table, stage.sql)
         assert engine.preview(stages[-1].output_table) == [("ATL", 125)]
+
+
+def test_chained_recursive_ctes_preserve_recursive_flag_on_seed() -> None:
+    sql = """
+        WITH RECURSIVE
+        a AS (
+            SELECT id FROM t
+            UNION ALL
+            SELECT a.id + 1 FROM a WHERE a.id < 3
+        ),
+        b AS (
+            SELECT id FROM a
+            UNION ALL
+            SELECT b.id + 1 FROM b WHERE b.id < 4
+        )
+        SELECT * FROM b
+    """
+    stages = Planner().plan(sql)
+    with Engine() as engine:
+        engine.execute("CREATE TABLE t AS SELECT 1 AS id")
+        for stage in stages:
+            engine.materialize(stage.output_table, stage.sql)
+        rows = sorted(r[0] for r in engine.preview(stages[-1].output_table))
+        assert rows == [1, 2, 2, 3, 3, 3, 4, 4, 4]

@@ -287,7 +287,7 @@ class LocalFileConnector(Connector):
     ) -> tuple[str, list[object]]:
         """Build a parameterized DuckDB query for the extraction request."""
         reader = "read_csv_auto" if source.suffix.lower() == ".csv" else "read_parquet"
-        query = f"SELECT * FROM {reader}(?)"
+        query = f"SELECT * FROM {reader}(?, hive_partitioning=false)"
         parameters: list[object] = [str(source)]
         conditions: list[str] = []
         if request.date_column is not None and request.date_window is not None:

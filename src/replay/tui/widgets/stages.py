@@ -1,6 +1,7 @@
 import sqlglot
 from rich.text import Text
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 from textual.binding import Binding
 from textual.widgets import OptionList
 from textual.widgets.option_list import Option
@@ -10,10 +11,18 @@ from replay.models import Operation, Stage, StageResult
 
 def describe_stage(stage: Stage) -> str:
     """Return a short human-readable title for a stage."""
-    query = sqlglot.parse_one(stage.sql, read="duckdb")
+    fallback = stage.name.removeprefix(f"{stage.cte_name} | ")
+    try:
+        query = sqlglot.parse_one(stage.sql, read="duckdb")
+    except SqlglotError:
+        return fallback
     if stage.operation == Operation.ORDER:
-        keys = query.args["order"].expressions
-        return "Order by " + ", ".join(str(k.sql(dialect="duckdb")) for k in keys)
+        order = query.args.get("order")
+        if order is None:
+            return fallback
+        return "Order by " + ", ".join(
+            str(k.sql(dialect="duckdb")) for k in order.expressions
+        )
     if stage.operation == Operation.WINDOW:
         functions = dict.fromkeys(
             str(w.this.sql_name())
@@ -22,7 +31,7 @@ def describe_stage(stage: Stage) -> str:
         )
         return "Window " + ", ".join(functions)
     if stage.operation in (Operation.QUALIFY, Operation.HAVING):
-        return str(query.args[stage.operation.value])
+        return str(query.args.get(stage.operation.value) or fallback)
     if not isinstance(query, exp.Select) or stage.operation in (
         Operation.BRANCH,
         Operation.UNION,
@@ -30,15 +39,17 @@ def describe_stage(stage: Stage) -> str:
         Operation.SEED,
         Operation.RECURSIVE,
     ):
-        return stage.name.removeprefix(f"{stage.cte_name} | ")
+        return fallback
     if stage.operation == Operation.PROJECT:
         count = len(query.expressions)
         if any(item.is_star for item in query.expressions):
             return "Select wildcard columns"
         return f"Select {count} column{'s' if count != 1 else ''}"
     if stage.operation == Operation.FILTER:
-        predicate = query.args["where"].this
-        assert isinstance(predicate, exp.Expr)
+        where = query.args.get("where")
+        if where is None or not isinstance(where.this, exp.Expr):
+            return fallback
+        predicate = where.this
         if isinstance(predicate, exp.And):
             return f"Filter by {len(list(predicate.flatten()))} conditions"
         condition = predicate.sql(dialect="duckdb")
@@ -58,11 +69,17 @@ def describe_stage(stage: Stage) -> str:
         names = ", ".join(key.sql(dialect="duckdb") for key in keys)
         return f"Group by {names}"
     if stage.operation == Operation.JOIN:
-        join = query.args["joins"][-1]
+        joins = query.args.get("joins")
+        if not joins:
+            return fallback
+        join = joins[-1]
         table = join.this
         action = "Left join" if join.side else "Inner join"
     else:
-        table = query.args["from_"].this
+        source = query.args.get("from_")
+        if source is None:
+            return fallback
+        table = source.this
         action = "Scan"
     if isinstance(table, exp.Subquery):
         return f"{action} subquery {table.alias}"

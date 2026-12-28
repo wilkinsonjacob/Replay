@@ -298,6 +298,8 @@ class Planner:
             label = f"{scope} / {cte.alias}" if scope else f"CTE: {cte.alias}"
             if clause.args.get("recursive") and isinstance(cte.this, exp.Union):
                 seed = with_definitions(cte.this.left, query.ctes[:i])
+                if seed.ctes:
+                    seed.args["with_"].set("recursive", True)
                 self._emit(
                     stages, seed, Operation.SEED, "Recursive seed", label, cte.alias
                 )
