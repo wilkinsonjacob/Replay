@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from replay.agent import (
+    build_report,
     diff_executions,
     error_payload,
     inspect_anomalies,
@@ -16,6 +17,7 @@ from replay.agent import (
     inspect_stage,
     query_stage,
     serialize_value,
+    trace_column,
 )
 from replay.cli import app
 from replay.debugger import Debugger
@@ -307,3 +309,89 @@ def test_cli_agent_commands_json(tmp_path: Path, sample_data: Path) -> None:
     assert err_json["ok"] is False
     assert err_json["error"]["code"] == "stage_not_found"
     assert err_json["error"]["available_stages"]
+
+
+def test_trace_column_and_build_report(tmp_path: Path) -> None:
+    orders = tmp_path / "orders.csv"
+    orders.write_text(
+        "order_id,customer_id,amount\n1,10,100\n2,20,200\n3,99,50\n",
+        encoding="utf-8",
+    )
+    customers = tmp_path / "customers.csv"
+    customers.write_text(
+        "customer_id,tier\n10,gold\n10,dup\n20,silver\n",
+        encoding="utf-8",
+    )
+    sql = (
+        "SELECT o.order_id, CAST(o.amount AS DOUBLE) AS amount, c.tier "
+        "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id"
+    )
+    sql_path = tmp_path / "pipeline.sql"
+    sql_path.write_text(sql, encoding="utf-8")
+
+    with Debugger() as db:
+        db.register_directory(tmp_path)
+        db.run(sql)
+
+        tier_trace = trace_column(db, "tier")
+        assert tier_trace["ok"] is True
+        assert tier_trace["found"] is True
+        assert tier_trace["introduced_at_stage_id"] is not None
+        assert tier_trace["null_spikes"] or any(
+            (s["null_count"] or 0) > 0 for s in tier_trace["stages"]
+        )
+
+        amount_trace = trace_column(db, "amount")
+        assert amount_trace["type_changes"]
+
+        missing_trace = trace_column(db, "nonexistent_col")
+        assert missing_trace["found"] is False
+        assert missing_trace["stages"] == []
+
+        report = build_report(db, row_limit=2)
+        assert report["ok"] is True
+        assert "# Replay Diagnostic Report" in report["markdown"]
+        assert "## Pipeline Stages" in report["markdown"]
+        assert "## SQL" in report["markdown"]
+        assert report["culprit_samples"]
+
+    report_out = tmp_path / "out" / "report.md"
+    rep_res = runner.invoke(
+        app,
+        [
+            "report",
+            str(sql_path),
+            "--data",
+            str(tmp_path),
+            "--output",
+            str(report_out),
+            "--no-sql",
+        ],
+    )
+    assert rep_res.exit_code == 0, rep_res.output
+    md = report_out.read_text(encoding="utf-8")
+    assert "# Replay Diagnostic Report" in md
+    assert "## SQL" not in md
+
+    rep_json_res = runner.invoke(
+        app,
+        ["report", str(sql_path), "--data", str(tmp_path), "--json"],
+    )
+    assert rep_json_res.exit_code == 0, rep_json_res.output
+    assert json.loads(rep_json_res.output)["ok"] is True
+
+    lin_res = runner.invoke(
+        app,
+        ["lineage", str(sql_path), "tier", "--data", str(tmp_path), "--json"],
+    )
+    assert lin_res.exit_code == 0, lin_res.output
+    lin_json = json.loads(lin_res.output)
+    assert lin_json["ok"] is True
+    assert lin_json["found"] is True
+
+    lin_text = runner.invoke(
+        app,
+        ["lineage", str(sql_path), "tier", "--data", str(tmp_path)],
+    )
+    assert lin_text.exit_code == 0, lin_text.output
+    assert "Column: tier" in lin_text.output

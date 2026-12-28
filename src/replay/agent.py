@@ -1027,3 +1027,281 @@ def error_payload(
         if isinstance(exc, UnregisteredDatasetError):
             details["available_datasets"] = list(debugger.datasets)
     return {"ok": False, "error": details}
+
+
+def _null_count(debugger: Debugger, table: str, column: str) -> int:
+    """Count NULL values for a single column in a materialized stage table."""
+    sql = (
+        f"SELECT count(*) FILTER (WHERE {_quote(column)} IS NULL) FROM {_quote(table)}"
+    )
+    row = debugger._engine.execute(sql).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def trace_column(
+    debugger: Debugger,
+    column: str,
+    *,
+    include_nulls: bool = True,
+) -> dict[str, Any]:
+    """Trace where a column is introduced, retyped, dropped, or spikes in NULLs."""
+    target = column.strip()
+    if not target:
+        raise ValueError("Column name must not be empty.")
+    result = debugger.result
+    if result is None:
+        raise InspectionError("No SQL execution is loaded.")
+
+    target_lower = target.lower()
+    entries: list[dict[str, Any]] = []
+    introduced_at: int | None = None
+    dropped_at: int | None = None
+    type_changes: list[dict[str, Any]] = []
+    null_spikes: list[dict[str, Any]] = []
+    found = False
+    prev_state: dict[int, tuple[str | None, int | None, float | None]] = {}
+
+    for stage_result in result.stages:
+        stage = stage_result.stage
+        schema = debugger.schema(stage.id)
+        match = next(
+            ((name, dtype) for name, dtype in schema if name.lower() == target_lower),
+            None,
+        )
+        previous = _previous_stage(debugger, stage_result)
+        prev_type, prev_nulls, prev_rate = (
+            prev_state.get(previous.stage.id, (None, None, None))
+            if previous is not None
+            else (None, None, None)
+        )
+        if match is None:
+            prev_state[stage.id] = (None, None, None)
+            if prev_type is not None:
+                if dropped_at is None:
+                    dropped_at = stage.id
+                entries.append(
+                    {
+                        "stage_id": stage.id,
+                        "name": stage.name,
+                        "operation": stage.operation.value,
+                        "present": False,
+                        "column_name": None,
+                        "type": None,
+                        "event": "dropped",
+                        "row_count": stage_result.row_count,
+                        "null_count": None,
+                        "null_rate": None,
+                        "null_delta": None,
+                        "null_spike": False,
+                    }
+                )
+            continue
+
+        found = True
+        col_name, col_type = match
+        null_count: int | None = None
+        null_rate: float | None = None
+        null_delta: int | None = None
+        null_spike = False
+        if include_nulls:
+            null_count = _null_count(debugger, stage.output_table, col_name)
+            null_rate = (
+                round(null_count / stage_result.row_count, 4)
+                if stage_result.row_count > 0
+                else 0.0
+            )
+            if prev_nulls is not None and prev_rate is not None:
+                null_delta = null_count - prev_nulls
+                if null_delta > 0 and (
+                    prev_rate == 0.0 or null_rate - prev_rate >= 0.2
+                ):
+                    null_spike = True
+                    null_spikes.append(
+                        {
+                            "stage_id": stage.id,
+                            "from_nulls": prev_nulls,
+                            "to_nulls": null_count,
+                            "from_rate": prev_rate,
+                            "to_rate": null_rate,
+                        }
+                    )
+
+        if prev_type is None:
+            event = "introduced"
+            if introduced_at is None:
+                introduced_at = stage.id
+        elif prev_type != col_type:
+            event = "type_changed"
+            type_changes.append(
+                {
+                    "stage_id": stage.id,
+                    "from": prev_type,
+                    "to": col_type,
+                }
+            )
+        else:
+            event = "unchanged"
+
+        prev_state[stage.id] = (col_type, null_count, null_rate)
+        entries.append(
+            {
+                "stage_id": stage.id,
+                "name": stage.name,
+                "operation": stage.operation.value,
+                "present": True,
+                "column_name": col_name,
+                "type": col_type,
+                "event": event,
+                "row_count": stage_result.row_count,
+                "null_count": null_count,
+                "null_rate": null_rate,
+                "null_delta": null_delta,
+                "null_spike": null_spike,
+            }
+        )
+
+    return {
+        "ok": True,
+        "column": target,
+        "found": found,
+        "introduced_at_stage_id": introduced_at,
+        "dropped_at_stage_id": dropped_at,
+        "type_changes": type_changes,
+        "null_spikes": null_spikes,
+        "stages": entries,
+    }
+
+
+_ANOMALY_DRILL_MAP = {
+    "join_fanout": "fanout",
+    "join_low_match": "unmatched_left",
+    "large_filter_drop": "removed_rows",
+}
+
+
+def _render_report_markdown(
+    overview: dict[str, Any],
+    culprit_samples: list[dict[str, Any]],
+    *,
+    include_sql: bool,
+    sql: str,
+) -> str:
+    """Format a structured Replay report payload into concise Markdown."""
+    final = overview["final_stage"]
+    stages = overview.get("stages", [])
+    total_time_ms = sum(
+        float(stage["execution_time_ms"])
+        for stage in stages
+        if stage.get("loaded", True) and stage.get("execution_time_ms") is not None
+    )
+    final_text = (
+        f"{final['rows']:,} ({final['columns']} columns)" if final is not None else "—"
+    )
+    lines = [
+        "# Replay Diagnostic Report",
+        "",
+        f"- **Equivalent:** {'Yes' if overview['equivalent'] else 'No'}",
+        f"- **Stages:** {overview['stage_count']}",
+        f"- **Final rows:** {final_text}",
+        f"- **Total stage time:** {total_time_ms:.2f} ms",
+        "",
+        "## Pipeline Stages",
+        "",
+        "| Stage | Operation | Name | Rows | Delta | Time (ms) |",
+        "| ---: | --- | --- | ---: | ---: | ---: |",
+    ]
+    for stage in stages:
+        if not stage.get("loaded", True):
+            lines.append(
+                f"| {stage['id']} | `{stage['operation']}` | {stage['name']} "
+                "| — | — | — |"
+            )
+            continue
+        delta = stage["row_delta"]
+        delta_text = f"{delta:+,}" if delta is not None else "—"
+        lines.append(
+            f"| {stage['id']} | `{stage['operation']}` | {stage['name']} "
+            f"| {stage['rows_out']:,} | {delta_text} "
+            f"| {stage['execution_time_ms']:.2f} |"
+        )
+    anomalies = overview.get("anomalies", [])
+    lines.extend(["", "## Anomalies", ""])
+    if not anomalies:
+        lines.append("No anomalies detected.")
+    else:
+        for item in anomalies:
+            stage_id = item.get("stage_id")
+            prefix = f"Stage {stage_id}: " if stage_id is not None else ""
+            lines.append(
+                f"- **[{item['severity']}] {prefix}{item['kind']}** — {item['summary']}"
+            )
+    if culprit_samples:
+        lines.extend(["", "## Culprit Row Samples", ""])
+        for sample in culprit_samples:
+            data = sample["sample"]
+            lines.append(
+                f"### Stage {sample['stage_id']} · `{sample['kind']}` "
+                f"({data['returned_rows']} of {data['total_rows']} rows)"
+            )
+            cols = data["columns"]
+            if cols and data["rows"]:
+                lines.append("")
+                lines.append("| " + " | ".join(cols) + " |")
+                lines.append("| " + " | ".join("---" for _ in cols) + " |")
+                for row in data["rows"]:
+                    cells = ["NULL" if v is None else str(v) for v in row]
+                    lines.append("| " + " | ".join(cells) + " |")
+            lines.append("")
+    if include_sql and sql.strip():
+        lines.extend(["", "## SQL", "", "```sql", sql.strip(), "```"])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_report(
+    debugger: Debugger,
+    *,
+    anomaly_limit: int = 10,
+    row_limit: int = 5,
+    max_cell_chars: int = 120,
+    include_sql: bool = True,
+) -> dict[str, Any]:
+    """Generate a compact diagnostic report (JSON + Markdown) for an execution."""
+    result = debugger.result
+    if result is None:
+        raise InspectionError("No SQL execution is loaded.")
+    overview = inspect_execution(debugger, include_stages=True)
+    culprit_samples: list[dict[str, Any]] = []
+    for item in overview["anomalies"][:anomaly_limit]:
+        drill_kind = _ANOMALY_DRILL_MAP.get(str(item.get("kind", "")))
+        stage_id = item.get("stage_id")
+        if drill_kind is None or not isinstance(stage_id, int):
+            continue
+        try:
+            drill = inspect_anomalies(
+                debugger,
+                stage_id,
+                kind=drill_kind,
+                limit=row_limit,
+                max_cell_chars=max_cell_chars,
+            )
+        except ReplayError:
+            continue
+        culprit_samples.append(
+            {
+                "stage_id": stage_id,
+                "kind": drill_kind,
+                "sample": drill["data"],
+            }
+        )
+    markdown = _render_report_markdown(
+        overview,
+        culprit_samples,
+        include_sql=include_sql,
+        sql=result.original_sql,
+    )
+    return {
+        "ok": True,
+        "overview": overview,
+        "culprit_samples": culprit_samples,
+        "markdown": markdown,
+    }

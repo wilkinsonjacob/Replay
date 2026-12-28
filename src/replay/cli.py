@@ -14,12 +14,14 @@ import typer
 from rich.console import Console
 
 from replay.agent import (
+    build_report,
     diff_executions,
     error_payload,
     inspect_anomalies,
     inspect_execution,
     inspect_stage,
     query_stage,
+    trace_column,
 )
 from replay.config import TableSettings, load_config
 from replay.connectors import ExtractionManager, TeradataConnector
@@ -1162,6 +1164,217 @@ def diff_cmd(
             f"Equivalent: {payload['outputs_equivalent']}  "
             f"Row delta: {payload['row_delta']:+,}  "
             f"First divergence stage: {payload['first_divergence_stage_id']}"
+        )
+
+
+@app.command("report")
+def report_cmd(
+    sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Path to the SQL query file to report on.",
+        ),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of local CSV/Parquet datasets.",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of a saved Replay snapshot.",
+        ),
+    ] = None,
+    dialect: Annotated[
+        str,
+        typer.Option("--dialect", help="Input SQL dialect (duckdb or teradata)."),
+    ] = "duckdb",
+    anomaly_limit: Annotated[
+        int,
+        typer.Option("--anomaly-limit", min=1, help="Max anomalies to drill into."),
+    ] = 10,
+    row_limit: Annotated[
+        int,
+        typer.Option("--row-limit", min=1, help="Sample culprit rows per anomaly."),
+    ] = 5,
+    max_cell_chars: Annotated[
+        int,
+        typer.Option("--max-cell-chars", min=1, help="Max chars per cell value."),
+    ] = 120,
+    no_sql: Annotated[
+        bool,
+        typer.Option("--no-sql", help="Omit the original SQL from the report."),
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write the report to this file instead of stdout.",
+        ),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit strict JSON output (including errors)."),
+    ] = False,
+) -> None:
+    """Export a concise Markdown or JSON diagnostic report for a SQL pipeline."""
+    try:
+        sql = _read_sql_file(sql_file)
+        with _open_loaded_debugger(
+            sql,
+            data=data,
+            snapshot=snapshot,
+            dialect=dialect,
+            verify=True,
+            lazy=False,
+        ) as debugger:
+            payload = build_report(
+                debugger,
+                anomaly_limit=anomaly_limit,
+                row_limit=row_limit,
+                max_cell_chars=max_cell_chars,
+                include_sql=not no_sql,
+            )
+    except (ReplayError, OSError, ValueError) as exc:
+        _emit_error(exc, as_json=as_json)
+        return
+    if output is not None:
+        text = json.dumps(payload, indent=2) if as_json else payload["markdown"]
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            _emit_error(exc, as_json=as_json)
+            return
+        if as_json:
+            _emit_json({"ok": True, "output": str(output)})
+        else:
+            typer.echo(f"Wrote report to {output}")
+    elif as_json:
+        _emit_json(payload)
+    else:
+        typer.echo(payload["markdown"], nl=False)
+
+
+@app.command("lineage")
+def lineage_cmd(
+    sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Path to the SQL query file to trace.",
+        ),
+    ],
+    column: Annotated[
+        str,
+        typer.Argument(help="Column name to trace across pipeline stages."),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of local CSV/Parquet datasets.",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of a saved Replay snapshot.",
+        ),
+    ] = None,
+    dialect: Annotated[
+        str,
+        typer.Option("--dialect", help="Input SQL dialect (duckdb or teradata)."),
+    ] = "duckdb",
+    no_nulls: Annotated[
+        bool,
+        typer.Option("--no-nulls", help="Skip per-stage NULL counts."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit strict JSON output (including errors)."),
+    ] = False,
+) -> None:
+    """Trace where a column is introduced, retyped, dropped, or spikes in NULLs."""
+    try:
+        sql = _read_sql_file(sql_file)
+        with _open_loaded_debugger(
+            sql,
+            data=data,
+            snapshot=snapshot,
+            dialect=dialect,
+            verify=True,
+            lazy=False,
+        ) as debugger:
+            payload = trace_column(
+                debugger,
+                column,
+                include_nulls=not no_nulls,
+            )
+    except (ReplayError, OSError, ValueError) as exc:
+        _emit_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_json(payload)
+        return
+    if not payload["found"]:
+        typer.echo(f"Column {column!r} was not found in any stage.")
+        return
+    typer.echo(
+        f"Column: {payload['column']}  "
+        f"Introduced: Stage {payload['introduced_at_stage_id']}  "
+        f"Dropped: {payload['dropped_at_stage_id']}"
+    )
+    for entry in payload["stages"]:
+        dtype = entry["type"] or "-"
+        if entry["null_count"] is not None:
+            null_text = (
+                f"  nulls {entry['null_count']:,}/{entry['row_count']:,} "
+                f"({entry['null_rate'] * 100:.1f}%)"
+                + (" [SPIKE]" if entry["null_spike"] else "")
+            )
+        else:
+            null_text = ""
+        typer.echo(
+            f"  Stage {entry['stage_id']:02d}  {entry['event']:12s}  "
+            f"{dtype:12s}{null_text}"
         )
 
 

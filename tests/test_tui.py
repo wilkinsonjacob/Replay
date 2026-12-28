@@ -36,8 +36,9 @@ from replay.models import Operation, Stage, StageResult
 from replay.tui import ReplayApp
 from replay.tui.extraction import ExtractionApp, Preparation
 from replay.tui.screens import HelpScreen
-from replay.tui.screens.edit import EditSqlScreen, ForkDiffScreen
-from replay.tui.screens.explore import AnomalyRowsScreen
+from replay.tui.screens.edit import EditSqlScreen, ForkDiffScreen, SqlTextArea
+from replay.tui.screens.explore import AnomalyRowsScreen, DataPrompt
+from replay.tui.screens.settings import Settings
 from replay.tui.widgets import (
     DataView,
     MetricsView,
@@ -1887,9 +1888,7 @@ async def test_explore_menu_does_not_jump_from_bottom(
         assert panel.styles.visibility == "visible"
         assert (first.x.value, first.y.value) != (0, 0)
         # Below or fully above — never covering the selected cell.
-        assert (
-            panel.region.y >= cell_bottom or panel.region.bottom <= cell_top
-        )
+        assert panel.region.y >= cell_bottom or panel.region.bottom <= cell_top
         await pilot.pause()
         assert panel.styles.offset == first
         await pilot.press("escape")
@@ -1901,9 +1900,7 @@ async def test_explore_menu_opens_above_bottom_cell(
 ) -> None:
     """Near the bottom of a short terminal, the menu sits above the cell."""
     rows = "\n".join(f"{i},ATL,{100 + i}" for i in range(1, 40))
-    (tmp_path / "flights.csv").write_text(
-        "flight_id,origin,passengers\n" + rows + "\n"
-    )
+    (tmp_path / "flights.csv").write_text("flight_id,origin,passengers\n" + rows + "\n")
     with Debugger() as db:
         db.register("flights", tmp_path / "flights.csv")
         db.run("SELECT * FROM flights")
@@ -1913,10 +1910,7 @@ async def test_explore_menu_opens_above_bottom_cell(
             await pilot.press("enter")
             table.move_cursor(row=table.row_count - 1, column=0)
             cell_top = (
-                table.region.y
-                + table.cursor_coordinate.row
-                + 1
-                - table.scroll_offset.y
+                table.region.y + table.cursor_coordinate.row + 1 - table.scroll_offset.y
             )
             cell_bottom = cell_top + 1
             await pilot.press("enter")
@@ -1927,9 +1921,7 @@ async def test_explore_menu_opens_above_bottom_cell(
             assert panel.region.y >= 0
             assert panel.region.bottom <= app.size.height
             # Cell itself must stay clear of the menu.
-            assert not (
-                panel.region.y < cell_bottom and panel.region.bottom > cell_top
-            )
+            assert not (panel.region.y < cell_bottom and panel.region.bottom > cell_top)
             await pilot.press("escape")
 
 
@@ -2128,11 +2120,7 @@ async def test_metrics_culprit_drill_down_join_and_filter(tmp_path: Path) -> Non
     orders = tmp_path / "orders.csv"
     customers = tmp_path / "customers.csv"
     orders.write_text(
-        "order_id,customer_id,amount\n"
-        "1,10,100\n"
-        "2,20,200\n"
-        "3,30,\n"
-        "4,99,50\n",
+        "order_id,customer_id,amount\n1,10,100\n2,20,200\n3,30,\n4,99,50\n",
         encoding="utf-8",
     )
     customers.write_text(
@@ -2257,37 +2245,45 @@ async def test_edit_sql_syntax_highlighting_toggle(tmp_path: Path) -> None:
             await pilot.press("e")
             await pilot.pause()
             assert isinstance(app.screen, EditSqlScreen)
-            editor = app.screen.query_one("#fork-sql-input", TextArea)
+            editor = app.screen.query_one("#fork-sql-input", SqlTextArea)
             toggle = app.screen.query_one("#toggle-highlight", Button)
-            assert editor.language == "sql"
+            assert editor.syntax_highlighting is True
             assert str(toggle.label) == "Syntax: On"
             assert not toggle.disabled
             assert editor._highlights[0]
-            assert any(
-                name == "comment" for _, _, name in editor._highlights[0]
-            )
+            assert any(name == "comment" for _, _, name in editor._highlights[0])
             select_colors = {
                 s.style.color.name
                 for s in editor.render_line(1)
-                if s.style and s.style.color and s.text.strip() in {"SELECT", "'hi'", "0", "TRUE"}
+                if s.style
+                and s.style.color
+                and s.text.strip() in {"SELECT", "'hi'", "0", "TRUE"}
             }
             assert len(select_colors) >= 3
 
             editor.move_cursor((1, 7))
+            editor.insert("/*x*/")
+            edited_sql = editor.text
             await pilot.click("#toggle-highlight")
             await pilot.pause()
-            assert editor.language is None
+            assert editor.syntax_highlighting is False
             assert str(toggle.label) == "Syntax: Off"
             assert not editor._highlights
-            assert editor.cursor_location == (1, 7)
+            assert editor.cursor_location == (1, 12)
             assert app.focused is editor
+            assert Settings.load().syntax_highlighting is False
+
+            # Undo history must survive toggling syntax highlighting.
+            editor.undo()
+            await pilot.pause()
+            assert editor.text != edited_sql
 
             await pilot.press("ctrl+l")
             await pilot.pause()
-            assert editor.language == "sql"
+            assert editor.syntax_highlighting is True
             assert str(toggle.label) == "Syntax: On"
             assert editor._highlights[1]
-            assert editor.cursor_location == (1, 7)
+            assert Settings.load().syntax_highlighting is True
             assert app.focused is editor
 
 
@@ -2310,3 +2306,64 @@ async def test_edit_sql_syntax_highlighting_multiline_and_utf8(tmp_path: Path) -
             # 'héllo' is 8 UTF-8 bytes (é is 2 bytes).
             assert (7, 15, "string") in editor._highlights[2]
             assert (17, 19, "number") in editor._highlights[2]
+
+
+@pytest.mark.asyncio
+async def test_edit_sql_format_history_save_and_diff(tmp_path: Path) -> None:
+    items = tmp_path / "items.csv"
+    items.write_text("id,val\n1,10\n2,20\n3,30\n", encoding="utf-8")
+    baseline = "SELECT id, val FROM items WHERE val >= 10"
+    messy_fork = "select id,val from items where val>=20"
+    saved_path = tmp_path / "saved" / "my_fork.sql"
+    with Debugger() as db:
+        db.register("items", items)
+        db.run(baseline)
+        app = ReplayApp(db)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("e")
+            await pilot.pause()
+            assert isinstance(app.screen, EditSqlScreen)
+            editor = app.screen.query_one("#fork-sql-input", SqlTextArea)
+            editor.load_text(messy_fork)
+            await pilot.click("#format-sql")
+            await pilot.pause()
+            formatted = editor.text
+            assert "\n" in formatted
+            assert "SELECT" in formatted
+
+            # Save the formatted SQL via DataPrompt.
+            await pilot.click("#save-sql")
+            await pilot.pause()
+            assert isinstance(app.screen, DataPrompt)
+            app.screen.query_one(Input).value = str(saved_path)
+            await pilot.click("#apply")
+            await pilot.pause()
+            assert saved_path.read_text(encoding="utf-8") == formatted
+
+            # Compare fork and confirm SQL DIFF appears in ForkDiffScreen.
+            await pilot.click("#compare")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+            assert isinstance(app.screen, ForkDiffScreen)
+            diff_text = str(app.screen.query_one("#fork-diff-content", Static).content)
+            assert "SQL DIFF" in diff_text
+            assert "val >= 20" in diff_text
+            await pilot.click("#keep")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+
+            # Reopen Edit & Fork and cycle back through history.
+            await pilot.press("e")
+            await pilot.pause()
+            assert isinstance(app.screen, EditSqlScreen)
+            assert not app.screen.query_one("#prev-fork", Button).disabled
+            await pilot.click("#prev-fork")
+            await pilot.pause()
+            assert (
+                app.screen.query_one("#fork-sql-input", SqlTextArea).text == formatted
+            )
+            await pilot.click("#next-fork")
+            await pilot.pause()
+            assert app.screen.query_one("#fork-sql-input", SqlTextArea).text == baseline
