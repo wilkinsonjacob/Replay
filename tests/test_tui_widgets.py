@@ -4,7 +4,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from rich.style import Style
 from rich.syntax import Syntax
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.widgets import Button, DataTable, Static
 
@@ -17,6 +19,7 @@ from replay.tui.widgets import (
     SQLView,
     StageNavigator,
 )
+from replay.tui.widgets.data import PreviewTable
 
 
 class WidgetApp(App[None]):
@@ -418,3 +421,29 @@ async def test_schema_view_clear(debugger: Debugger) -> None:
         assert view.schema == ()
         assert table.row_count == 0
         assert len(table.columns) == 0
+
+
+@pytest.mark.asyncio
+async def test_preview_table_virtualizes_fixed_columns_and_caches() -> None:
+    class TableApp(App[None]):
+        def compose(self) -> ComposeResult:
+            yield PreviewTable(id="preview")
+
+    app = TableApp()
+    async with app.run_test(size=(50, 15)) as pilot:
+        table = app.query_one("#preview", PreviewTable)
+        table.add_columns(*(f"col_{i:02d}" for i in range(30)))
+        for row in range(5):
+            table.add_row(*(Text(f"r{row}c{col:02d}_val") for col in range(30)))
+        for fixed in (0, 2):
+            table.fixed_columns = fixed
+            table._line_cache.clear()
+            await pilot.pause()
+            for scroll_x in (0, 5, 40):
+                table.scroll_to(x=scroll_x, animate=False, immediate=True)
+                await pilot.pause()
+                x1, x2 = scroll_x, scroll_x + table.size.width
+                got = table._render_line(1, x1, x2, Style())
+                want = DataTable._render_line(table, 1, x1, x2, Style())
+                assert got.text == want.text
+                assert table._render_line(1, x1, x2, Style()) is got

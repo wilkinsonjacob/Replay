@@ -39,31 +39,72 @@ class PreviewTable(DataTable[Text]):
         for key in new_rows:
             if key in self.rows:
                 for column, cell in zip(columns, self.get_row(key), strict=True):
-                    width = max(map(cell_len, cell.plain.splitlines()), default=0)
+                    plain = cell.plain
+                    if "\n" not in plain:
+                        if len(plain) * 2 <= column.content_width:
+                            continue
+                        width = len(plain) if plain.isascii() else cell_len(plain)
+                    else:
+                        width = max(
+                            (
+                                len(line) if line.isascii() else cell_len(line)
+                                for line in plain.splitlines()
+                            ),
+                            default=0,
+                        )
                     column.content_width = max(column.content_width, width)
         super()._update_dimensions(())
 
     def _render_line(self, y: int, x1: int, x2: int, base_style: Style) -> Strip:
         """Render only the horizontally visible cells for wide tables."""
         # Textual normally renders every cell before cropping the row.
-        if (
-            self.fixed_columns
-            or len(self.columns) < 24
-            or self.virtual_size.width <= self.size.width
-        ):
+        if len(self.columns) < 24 or self.virtual_size.width <= self.size.width:
             return super()._render_line(y, x1, x2, base_style)
+        view_width = self.size.width
         row = y - 1
         if row >= self.row_count:
-            return Strip.blank(self.size.width, base_style)
+            return Strip.blank(view_width, base_style)
+        cache_key = (
+            y,
+            x1,
+            x2,
+            view_width,
+            self.cursor_coordinate,
+            self.hover_coordinate,
+            base_style,
+            self.cursor_type,
+            self._show_hover_cursor,
+            self._update_count,
+            self._pseudo_class_state,
+        )
+        if cache_key in self._line_cache:
+            return self._line_cache[cache_key]
         style = self._get_row_style(row, base_style)
+        columns = self.ordered_columns
+        fixed_count = self.fixed_columns
+        fixed_segments = []
+        fixed_width = 0
+        for index, column in enumerate(columns[:fixed_count]):
+            width = column.get_render_width(self)
+            cell = self._render_cell(
+                row,
+                index,
+                style,
+                width,
+                cursor=(row, index) == self.cursor_coordinate,
+                hover=(row, index) == self.hover_coordinate,
+            )
+            fixed_segments.extend(cell[0])
+            fixed_width += width
+        scroll_x1 = x1 + fixed_width
         segments = []
-        left = 0
+        left = fixed_width
         start = None
-        for index, column in enumerate(self.ordered_columns):
+        for index, column in enumerate(columns[fixed_count:], start=fixed_count):
             width = column.get_render_width(self)
             if left >= x2:
                 break
-            if left + width > x1:
+            if left + width > scroll_x1:
                 if start is None:
                     start = left
                 cell = self._render_cell(
@@ -76,12 +117,16 @@ class PreviewTable(DataTable[Text]):
                 )
                 segments.extend(cell[0])
             left += width
-        offset = x1 - (start or 0)
-        return (
-            Strip(segments)
-            .crop(offset, offset + self.size.width)
-            .adjust_cell_length(self.size.width, base_style)
+        offset = scroll_x1 - (start if start is not None else scroll_x1)
+        scroll_width = max(0, view_width - fixed_width)
+        scroll_strip = Strip(segments).crop(offset, offset + scroll_width)
+        strip = (
+            Strip(fixed_segments + list(scroll_strip))
+            .adjust_cell_length(view_width, base_style)
+            .simplify()
         )
+        self._line_cache[cache_key] = strip
+        return strip
 
 
 class _ChipButton(Button):
