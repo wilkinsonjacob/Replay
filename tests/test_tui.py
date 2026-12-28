@@ -1887,9 +1887,7 @@ async def test_explore_menu_does_not_jump_from_bottom(
         assert panel.styles.visibility == "visible"
         assert (first.x.value, first.y.value) != (0, 0)
         # Below or fully above — never covering the selected cell.
-        assert (
-            panel.region.y >= cell_bottom or panel.region.bottom <= cell_top
-        )
+        assert panel.region.y >= cell_bottom or panel.region.bottom <= cell_top
         await pilot.pause()
         assert panel.styles.offset == first
         await pilot.press("escape")
@@ -1901,9 +1899,7 @@ async def test_explore_menu_opens_above_bottom_cell(
 ) -> None:
     """Near the bottom of a short terminal, the menu sits above the cell."""
     rows = "\n".join(f"{i},ATL,{100 + i}" for i in range(1, 40))
-    (tmp_path / "flights.csv").write_text(
-        "flight_id,origin,passengers\n" + rows + "\n"
-    )
+    (tmp_path / "flights.csv").write_text("flight_id,origin,passengers\n" + rows + "\n")
     with Debugger() as db:
         db.register("flights", tmp_path / "flights.csv")
         db.run("SELECT * FROM flights")
@@ -1913,10 +1909,7 @@ async def test_explore_menu_opens_above_bottom_cell(
             await pilot.press("enter")
             table.move_cursor(row=table.row_count - 1, column=0)
             cell_top = (
-                table.region.y
-                + table.cursor_coordinate.row
-                + 1
-                - table.scroll_offset.y
+                table.region.y + table.cursor_coordinate.row + 1 - table.scroll_offset.y
             )
             cell_bottom = cell_top + 1
             await pilot.press("enter")
@@ -1927,9 +1920,7 @@ async def test_explore_menu_opens_above_bottom_cell(
             assert panel.region.y >= 0
             assert panel.region.bottom <= app.size.height
             # Cell itself must stay clear of the menu.
-            assert not (
-                panel.region.y < cell_bottom and panel.region.bottom > cell_top
-            )
+            assert not (panel.region.y < cell_bottom and panel.region.bottom > cell_top)
             await pilot.press("escape")
 
 
@@ -2128,11 +2119,7 @@ async def test_metrics_culprit_drill_down_join_and_filter(tmp_path: Path) -> Non
     orders = tmp_path / "orders.csv"
     customers = tmp_path / "customers.csv"
     orders.write_text(
-        "order_id,customer_id,amount\n"
-        "1,10,100\n"
-        "2,20,200\n"
-        "3,30,\n"
-        "4,99,50\n",
+        "order_id,customer_id,amount\n1,10,100\n2,20,200\n3,30,\n4,99,50\n",
         encoding="utf-8",
     )
     customers.write_text(
@@ -2263,13 +2250,13 @@ async def test_edit_sql_syntax_highlighting_toggle(tmp_path: Path) -> None:
             assert str(toggle.label) == "Syntax: On"
             assert not toggle.disabled
             assert editor._highlights[0]
-            assert any(
-                name == "comment" for _, _, name in editor._highlights[0]
-            )
+            assert any(name == "comment" for _, _, name in editor._highlights[0])
             select_colors = {
                 s.style.color.name
                 for s in editor.render_line(1)
-                if s.style and s.style.color and s.text.strip() in {"SELECT", "'hi'", "0", "TRUE"}
+                if s.style
+                and s.style.color
+                and s.text.strip() in {"SELECT", "'hi'", "0", "TRUE"}
             }
             assert len(select_colors) >= 3
 
