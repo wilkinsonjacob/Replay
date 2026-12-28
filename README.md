@@ -92,6 +92,16 @@ Replay uses SQLGlot to plan supported SQL and DuckDB to materialize each stage l
 
 [Teradata extraction](docs/teradata-extraction.md) supports dry runs and local snapshots. For live extraction, install the `teradata` extra and set `REPLAY_HOST`. The offline demos do not require credentials.
 
+## Use with LLMs and scripts
+
+Replay also ships headless, token-bounded JSON commands (`inspect`, `stage`, `anomalies`, `query`, and `diff`) for AI agents and automation:
+
+```sh
+uv run replay inspect examples/query.sql --data examples/data --json
+```
+
+See [LLM and agent usage](docs/llm-usage.md) for the recommended workflow, culprit-row drill-downs, read-only stage querying, and structured error contracts.
+
 ## Development
 
 ```sh

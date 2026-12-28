@@ -1,15 +1,26 @@
+import json
 import re
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import date as calendar_date
 from datetime import timedelta
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
 
+from replay.agent import (
+    diff_executions,
+    error_payload,
+    inspect_anomalies,
+    inspect_execution,
+    inspect_stage,
+    query_stage,
+)
 from replay.config import TableSettings, load_config
 from replay.connectors import ExtractionManager, TeradataConnector
 from replay.connectors.discovery import discover_sources
@@ -542,6 +553,616 @@ def debug(
             markup=False,
         )
         raise typer.Exit(code=1) from exc
+
+
+def _emit_json(payload: dict[str, Any]) -> None:
+    """Print strict RFC-8259 JSON payload to stdout."""
+    typer.echo(json.dumps(payload, indent=2, allow_nan=False))
+
+
+def _emit_error(
+    exc: BaseException,
+    *,
+    as_json: bool,
+    debugger: Debugger | None = None,
+) -> None:
+    """Emit structured JSON or concise stderr error output and exit non-zero."""
+    if as_json:
+        _emit_json(error_payload(exc, debugger=debugger))
+    else:
+        stderr.print("Error:", str(exc), style="bold red", markup=False)
+    raise typer.Exit(code=1) from exc
+
+
+def _read_sql_file(path: Path) -> str:
+    """Read and validate a non-empty SQL file."""
+    sql = path.read_text(encoding="utf-8")
+    if not sql.strip():
+        raise ValueError("SQL file is empty")
+    return sql
+
+
+@contextmanager
+def _open_loaded_debugger(
+    sql: str,
+    *,
+    data: Path | None,
+    snapshot: Path | None,
+    dialect: str,
+    verify: bool,
+    lazy: bool,
+) -> Generator[Debugger, None, None]:
+    """Open a Debugger with local data or a snapshot registered and SQL executed."""
+    if (data is None) == (snapshot is None):
+        raise ValueError("Provide exactly one of --data or --snapshot")
+    with Debugger() as debugger:
+        if snapshot is not None:
+            debugger.register_extractions(load_snapshot(snapshot))
+        else:
+            assert data is not None
+            if not debugger.register_directory(data):
+                raise ValueError("No CSV or Parquet datasets found")
+        debugger.run(sql, lazy=lazy, verify=verify, dialect=dialect)
+        yield debugger
+
+
+def _format_overview(payload: dict[str, Any]) -> str:
+    """Format an execution overview payload concisely for terminal reading."""
+    lines = [
+        f"Stages: {payload['loaded_stage_count']}/{payload['stage_count']} loaded  "
+        f"Equivalent: {payload['equivalent']}",
+        f"Datasets: {', '.join(payload['datasets'])}",
+    ]
+    final = payload["final_stage"]
+    if final is not None:
+        lines.append(
+            f"Final stage {final['id']}: {final['rows']:,} rows, {final['columns']} columns"
+        )
+    anomalies = payload["anomalies"]
+    if anomalies:
+        lines.append("\nAnomalies:")
+        for item in anomalies:
+            lines.append(
+                f"  [{item['severity']}] stage {item['stage_id']}: {item['summary']} "
+                f"-> {item['suggested_call']}"
+            )
+    else:
+        lines.append("\nNo anomalies detected.")
+    if payload["stages"]:
+        lines.append("\nPipeline:")
+        for st in payload["stages"]:
+            if not st.get("loaded", True):
+                lines.append(f"  {st['id']:02d}  {st['name']}  (on demand)")
+            else:
+                delta = st["row_delta"]
+                delta_str = f" ({delta:+,})" if delta else ""
+                lines.append(
+                    f"  {st['id']:02d}  {st['name']}  {st['rows_out']:,} rows{delta_str}"
+                )
+    return "\n".join(lines)
+
+
+def _format_rows(data_block: dict[str, Any]) -> str:
+    """Format a tabular JSON block into compact plain text."""
+    lines = [" | ".join(data_block["columns"])]
+    for row in data_block["rows"]:
+        lines.append(" | ".join("" if val is None else str(val) for val in row))
+    if data_block["truncated"]:
+        lines.append(f"... (truncated; returned {data_block['returned_rows']} rows)")
+    return "\n".join(lines)
+
+
+@app.command("inspect")
+def inspect_cmd(
+    sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Path to the SQL file to inspect.",
+        ),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of local CSV/Parquet datasets.",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of a saved Replay snapshot.",
+        ),
+    ] = None,
+    dialect: Annotated[
+        str,
+        typer.Option("--dialect", help="Input SQL dialect (duckdb or teradata)."),
+    ] = "duckdb",
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify/--no-verify",
+            help="Verify equivalence against the complete query.",
+        ),
+    ] = True,
+    lazy: Annotated[
+        bool,
+        typer.Option("--lazy", help="Load intermediate stages on demand."),
+    ] = False,
+    no_stages: Annotated[
+        bool,
+        typer.Option("--no-stages", help="Omit full stage list to reduce output size."),
+    ] = False,
+    max_anomalies: Annotated[
+        int,
+        typer.Option("--max-anomalies", min=0, help="Maximum anomalies to return."),
+    ] = 15,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit strict JSON output (including errors)."),
+    ] = False,
+) -> None:
+    """Summarize a SQL pipeline and rank anomalies for fast debugging."""
+    debugger: Debugger | None = None
+    try:
+        sql = _read_sql_file(sql_file)
+        with _open_loaded_debugger(
+            sql,
+            data=data,
+            snapshot=snapshot,
+            dialect=dialect,
+            verify=verify,
+            lazy=lazy,
+        ) as active:
+            debugger = active
+            payload = inspect_execution(
+                active,
+                include_stages=not no_stages,
+                max_anomalies=max_anomalies,
+            )
+    except (ReplayError, OSError, ValueError) as exc:
+        _emit_error(exc, as_json=as_json, debugger=debugger)
+        return
+    if as_json:
+        _emit_json(payload)
+    else:
+        typer.echo(_format_overview(payload))
+
+
+@app.command("stage")
+def stage_cmd(
+    sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Path to the SQL file.",
+        ),
+    ],
+    stage_id: Annotated[
+        int,
+        typer.Argument(min=1, help="Stage ID to inspect."),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of local CSV/Parquet datasets.",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of a saved Replay snapshot.",
+        ),
+    ] = None,
+    dialect: Annotated[
+        str,
+        typer.Option("--dialect", help="Input SQL dialect (duckdb or teradata)."),
+    ] = "duckdb",
+    tab: Annotated[
+        str,
+        typer.Option(
+            "--tab",
+            help="Section to return: summary, metrics, columns, profile, sql, schema, or data.",
+        ),
+    ] = "metrics",
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, help="Maximum rows to return for --tab data."),
+    ] = 20,
+    offset: Annotated[
+        int,
+        typer.Option("--offset", min=0, help="Row offset for --tab data."),
+    ] = 0,
+    column: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--column",
+            "-c",
+            help="Restrict --tab data to specific column names (repeatable).",
+        ),
+    ] = None,
+    max_cell_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-cell-chars",
+            min=1,
+            help="Maximum characters per returned cell value.",
+        ),
+    ] = 200,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit strict JSON output (including errors)."),
+    ] = False,
+) -> None:
+    """Inspect a single stage (metrics, SQL, schema, profile, or sample rows)."""
+    debugger: Debugger | None = None
+    try:
+        sql = _read_sql_file(sql_file)
+        with _open_loaded_debugger(
+            sql,
+            data=data,
+            snapshot=snapshot,
+            dialect=dialect,
+            verify=False,
+            lazy=True,
+        ) as active:
+            debugger = active
+            payload = inspect_stage(
+                active,
+                stage_id,
+                tab=tab,
+                limit=limit,
+                offset=offset,
+                columns=tuple(column or ()),
+                max_cell_chars=max_cell_chars,
+            )
+    except (ReplayError, OSError, ValueError) as exc:
+        _emit_error(exc, as_json=as_json, debugger=debugger)
+        return
+    if as_json:
+        _emit_json(payload)
+    elif tab == "data":
+        typer.echo(_format_rows(payload["data"]))
+    elif tab == "sql":
+        typer.echo(payload["sql"])
+    elif tab == "schema":
+        for item in payload["schema"]:
+            typer.echo(f"{item['name']}: {item['type']}")
+    elif tab in ("metrics", "columns", "profile"):
+        for item in payload[tab]:
+            typer.echo(
+                f"{item['label']}: {item['value']}" if item["label"] else item["value"]
+            )
+    else:
+        st = payload["stage"]
+        typer.echo(f"Stage {st['id']:02d}: {st['name']} ({st['rows_out']:,} rows)")
+
+
+@app.command("anomalies")
+def anomalies_cmd(
+    sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Path to the SQL file.",
+        ),
+    ],
+    stage_id: Annotated[
+        int,
+        typer.Argument(min=1, help="Stage ID to drill into."),
+    ],
+    kind: Annotated[
+        str,
+        typer.Option(
+            "--kind",
+            help="Culprit rows to fetch: unmatched_left, fanout, or removed_rows.",
+        ),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of local CSV/Parquet datasets.",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of a saved Replay snapshot.",
+        ),
+    ] = None,
+    dialect: Annotated[
+        str,
+        typer.Option("--dialect", help="Input SQL dialect (duckdb or teradata)."),
+    ] = "duckdb",
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, help="Maximum culprit rows to return."),
+    ] = 20,
+    max_cell_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-cell-chars",
+            min=1,
+            help="Maximum characters per returned cell value.",
+        ),
+    ] = 200,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit strict JSON output (including errors)."),
+    ] = False,
+) -> None:
+    """Return actual culprit rows behind unmatched joins, fanout keys, or dropped filter rows."""
+    debugger: Debugger | None = None
+    try:
+        sql = _read_sql_file(sql_file)
+        with _open_loaded_debugger(
+            sql,
+            data=data,
+            snapshot=snapshot,
+            dialect=dialect,
+            verify=False,
+            lazy=True,
+        ) as active:
+            debugger = active
+            payload = inspect_anomalies(
+                active,
+                stage_id,
+                kind=kind,
+                limit=limit,
+                max_cell_chars=max_cell_chars,
+            )
+    except (ReplayError, OSError, ValueError) as exc:
+        _emit_error(exc, as_json=as_json, debugger=debugger)
+        return
+    if as_json:
+        _emit_json(payload)
+    else:
+        typer.echo(_format_rows(payload["data"]))
+
+
+@app.command("query")
+def query_cmd(
+    sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Path to the SQL file.",
+        ),
+    ],
+    stage_id: Annotated[
+        int,
+        typer.Argument(min=1, help="Stage ID to query."),
+    ],
+    query_sql: Annotated[
+        str,
+        typer.Option(
+            "--sql",
+            help="Read-only DuckDB query referencing `stage` (and optionally `prev`).",
+        ),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of local CSV/Parquet datasets.",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of a saved Replay snapshot.",
+        ),
+    ] = None,
+    dialect: Annotated[
+        str,
+        typer.Option("--dialect", help="Input SQL dialect (duckdb or teradata)."),
+    ] = "duckdb",
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, help="Maximum rows to return."),
+    ] = 50,
+    max_cell_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-cell-chars",
+            min=1,
+            help="Maximum characters per returned cell value.",
+        ),
+    ] = 200,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit strict JSON output (including errors)."),
+    ] = False,
+) -> None:
+    """Run a read-only DuckDB query directly against a materialized stage."""
+    debugger: Debugger | None = None
+    try:
+        sql = _read_sql_file(sql_file)
+        with _open_loaded_debugger(
+            sql,
+            data=data,
+            snapshot=snapshot,
+            dialect=dialect,
+            verify=False,
+            lazy=True,
+        ) as active:
+            debugger = active
+            payload = query_stage(
+                active,
+                stage_id,
+                query_sql,
+                limit=limit,
+                max_cell_chars=max_cell_chars,
+            )
+    except (ReplayError, OSError, ValueError) as exc:
+        _emit_error(exc, as_json=as_json, debugger=debugger)
+        return
+    if as_json:
+        _emit_json(payload)
+    else:
+        typer.echo(_format_rows(payload["data"]))
+
+
+@app.command("diff")
+def diff_cmd(
+    left_sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Baseline SQL file.",
+        ),
+    ],
+    right_sql_file: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="Candidate SQL file to compare against baseline.",
+        ),
+    ],
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data",
+            "-d",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of local CSV/Parquet datasets.",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            resolve_path=True,
+            help="Directory of a saved Replay snapshot.",
+        ),
+    ] = None,
+    dialect: Annotated[
+        str,
+        typer.Option("--dialect", help="Input SQL dialect (duckdb or teradata)."),
+    ] = "duckdb",
+    sample_limit: Annotated[
+        int,
+        typer.Option("--sample-limit", min=1, help="Sample diff rows per side."),
+    ] = 5,
+    max_cell_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-cell-chars",
+            min=1,
+            help="Maximum characters per returned cell value.",
+        ),
+    ] = 200,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit strict JSON output (including errors)."),
+    ] = False,
+) -> None:
+    """Compare two SQL files on the same data and highlight the first divergence."""
+    try:
+        left_sql = _read_sql_file(left_sql_file)
+        right_sql = _read_sql_file(right_sql_file)
+        payload = diff_executions(
+            left_sql,
+            right_sql,
+            data=data,
+            snapshot=snapshot,
+            dialect=dialect,
+            sample_limit=sample_limit,
+            max_cell_chars=max_cell_chars,
+        )
+    except (ReplayError, OSError, ValueError) as exc:
+        _emit_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_json(payload)
+    else:
+        typer.echo(
+            f"Equivalent: {payload['outputs_equivalent']}  "
+            f"Row delta: {payload['row_delta']:+,}  "
+            f"First divergence stage: {payload['first_divergence_stage_id']}"
+        )
 
 
 def main() -> None:
