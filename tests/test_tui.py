@@ -19,6 +19,7 @@ from textual.widgets import (
     Static,
     TabbedContent,
     TabPane,
+    TextArea,
 )
 
 from replay.connectors import (
@@ -35,6 +36,7 @@ from replay.models import Operation, Stage, StageResult
 from replay.tui import ReplayApp
 from replay.tui.extraction import ExtractionApp, Preparation
 from replay.tui.screens import HelpScreen
+from replay.tui.screens.edit import EditSqlScreen, ForkDiffScreen
 from replay.tui.screens.explore import AnomalyRowsScreen
 from replay.tui.widgets import (
     DataView,
@@ -2196,3 +2198,47 @@ async def test_metrics_culprit_drill_down_join_and_filter(tmp_path: Path) -> Non
             assert removed_table.row_count == 2
             order_ids = {removed_table.get_row_at(i)[0] for i in range(2)}
             assert order_ids == {"3", "4"}
+
+
+@pytest.mark.asyncio
+async def test_edit_and_fork_compare_keep_and_adopt(tmp_path: Path) -> None:
+    items = tmp_path / "items.csv"
+    items.write_text("id,val\n1,10\n2,20\n3,30\n", encoding="utf-8")
+    baseline = "SELECT id, val FROM items WHERE val >= 20"
+    forked = "SELECT id, val FROM items WHERE val >= 30"
+    with Debugger() as db:
+        db.register("items", items)
+        db.run(baseline)
+        app = ReplayApp(db)
+        async with app.run_test(size=(100, 30)) as pilot:
+            # First run: compare and keep baseline
+            await pilot.press("e")
+            assert isinstance(app.screen, EditSqlScreen)
+            app.screen.query_one("#fork-sql-input", TextArea).load_text(forked)
+            await pilot.click("#compare")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+            assert isinstance(app.screen, ForkDiffScreen)
+            diff_text = str(app.screen.query_one("#fork-diff-content", Static).content)
+            assert "DIFFERENT" in diff_text
+            assert "-1" in diff_text
+            await pilot.click("#keep")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+            assert db.result is not None and db.result.original_sql == baseline
+
+            # Second run: compare and adopt fork
+            await pilot.press("e")
+            assert isinstance(app.screen, EditSqlScreen)
+            app.screen.query_one("#fork-sql-input", TextArea).load_text(forked)
+            await pilot.click("#compare")
+            while app._job is not None:
+                await pilot.pause(0.02)
+            await pilot.pause()
+            assert isinstance(app.screen, ForkDiffScreen)
+            await pilot.click("#adopt")
+            await pilot.pause()
+            assert db.result is not None and db.result.original_sql == forked
+            assert db.result.stages[-1].row_count == 1

@@ -1,0 +1,158 @@
+"""Interactive Edit & Fork SQL scratchpad and diff modal screens."""
+
+from typing import Any
+
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Button, Static, TextArea
+
+
+class EditSqlScreen(ModalScreen[str | None]):
+    """Modal SQL scratchpad for forking and comparing a modified query."""
+
+    BINDINGS = [("escape", "dismiss", "Cancel")]
+    DEFAULT_CSS = """
+    EditSqlScreen {
+        align: center middle;
+    }
+    EditSqlScreen > Vertical {
+        width: 90%;
+        max-width: 110;
+        height: 80%;
+        max-height: 30;
+        padding: 0 1;
+        border: round $primary;
+        background: $surface;
+    }
+    EditSqlScreen TextArea {
+        height: 1fr;
+    }
+    """
+
+    def __init__(self, sql: str) -> None:
+        """Initialize the editor with the current baseline SQL."""
+        super().__init__(classes="data-dialog")
+        self._initial_sql = sql
+
+    def compose(self) -> ComposeResult:
+        """Compose the SQL editor and Run/Cancel buttons."""
+        with Vertical():
+            yield Static("Edit & Fork SQL", markup=False, classes="dialog-title")
+            yield Static(
+                "Modify the query, then run and compare against the current execution.",
+                markup=False,
+                classes="dialog-hint",
+            )
+            yield TextArea(
+                self._initial_sql,
+                id="fork-sql-input",
+                show_line_numbers=True,
+            )
+            with Horizontal():
+                yield Button("Cancel", id="cancel")
+                yield Button("Run & Compare", id="compare", variant="primary")
+
+    def on_mount(self) -> None:
+        """Focus the SQL editor on open."""
+        self.query_one("#fork-sql-input", TextArea).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Submit edited SQL or cancel."""
+        if event.button.id == "compare":
+            sql = self.query_one("#fork-sql-input", TextArea).text
+            self.dismiss(sql if sql.strip() else None)
+        else:
+            self.dismiss(None)
+
+
+def _format_diff(diff: dict[str, Any]) -> Text:
+    """Render a diff_with_debugger payload into readable Rich Text."""
+    content = Text()
+    equivalent = diff["outputs_equivalent"]
+    content.append("Equivalence: ", style="dim")
+    content.append(
+        "IDENTICAL" if equivalent else "DIFFERENT",
+        style="bold green" if equivalent else "bold yellow",
+    )
+    content.append("\nRow delta: ", style="dim")
+    content.append(f"{diff['row_delta']:+,}", style="bold")
+    content.append(
+        f"  ({diff['left']['final_rows']:,} -> {diff['right']['final_rows']:,})\n"
+    )
+    content.append("Stages: ", style="dim")
+    content.append(f"{diff['left']['stage_count']} -> {diff['right']['stage_count']}")
+    divergence = diff["first_divergence_stage_id"]
+    if divergence is not None:
+        content.append(
+            f"  ·  First divergence: Stage {divergence:02d}", style="bold cyan"
+        )
+    content.append("\n")
+    schema_delta = diff["schema_diff"]
+    if any(schema_delta.values()):
+        content.append("\nSCHEMA CHANGES\n", style="bold cyan")
+        for col in schema_delta["added"]:
+            content.append(f"  + {col['name']} ({col['type']})\n", style="green")
+        for col in schema_delta["removed"]:
+            content.append(f"  - {col['name']} ({col['type']})\n", style="red")
+        for col in schema_delta["type_changed"]:
+            content.append(
+                f"  ~ {col['name']}: {col['from']} -> {col['to']}\n", style="yellow"
+            )
+    for key, heading in (
+        ("sample_only_in_left", "SAMPLE ONLY IN BASELINE"),
+        ("sample_only_in_right", "SAMPLE ONLY IN FORK"),
+    ):
+        block = diff.get(key)
+        if block and block["rows"]:
+            content.append(f"\n{heading}\n", style="bold cyan")
+            content.append(" | ".join(block["columns"]) + "\n", style="dim")
+            for row in block["rows"]:
+                content.append(
+                    " | ".join("NULL" if v is None else str(v) for v in row) + "\n"
+                )
+    return content
+
+
+class ForkDiffScreen(ModalScreen[bool]):
+    """Modal summarizing baseline vs forked SQL execution with Adopt option."""
+
+    BINDINGS = [("escape", "keep", "Keep baseline")]
+    DEFAULT_CSS = """
+    ForkDiffScreen {
+        align: center middle;
+    }
+    ForkDiffScreen > Vertical {
+        width: 86;
+        max-width: 95%;
+        height: 24;
+        max-height: 90%;
+        padding: 0 1;
+        border: round $primary;
+        background: $surface;
+    }
+    """
+
+    def __init__(self, diff: dict[str, Any]) -> None:
+        """Initialize the diff summary modal."""
+        super().__init__(classes="data-dialog")
+        self._diff = diff
+
+    def compose(self) -> ComposeResult:
+        """Compose the diff report and Keep/Adopt buttons."""
+        with Vertical():
+            yield Static("Fork Comparison", markup=False, classes="dialog-title")
+            with VerticalScroll():
+                yield Static(_format_diff(self._diff), id="fork-diff-content")
+            with Horizontal():
+                yield Button("Keep baseline", id="keep")
+                yield Button("Adopt fork", id="adopt", variant="primary")
+
+    def action_keep(self) -> None:
+        """Dismiss the modal keeping the baseline execution."""
+        self.dismiss(False)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Return True to adopt the fork, False to restore baseline."""
+        self.dismiss(event.button.id == "adopt")
